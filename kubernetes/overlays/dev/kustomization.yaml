@@ -1,0 +1,40 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: ivolve-dev
+
+resources:
+  - ../../base
+
+# Dev keeps the in-cluster MySQL: no RDS cost, and the data is disposable.
+patches:
+  - path: replicas-patch.yaml
+  - target:
+      kind: HorizontalPodAutoscaler
+      name: .*
+    patch: |
+      - op: replace
+        path: /spec/minReplicas
+        value: 1
+  # A single-replica deployment cannot satisfy minAvailable: 2 — the PDB would
+  # block every node drain in the cluster.
+  - target:
+      kind: PodDisruptionBudget
+      name: .*
+    patch: |
+      - op: replace
+        path: /spec/minAvailable
+        value: 1
+
+configMapGenerator:
+  - name: ivolve-config
+    behavior: merge
+    literals:
+      - APP_ENV=development
+      - LOG_LEVEL=debug
+
+images:
+  - name: ivolve-api
+    newTag: dev
+  - name: ivolve-storefront
+    newTag: dev
