@@ -1,0 +1,145 @@
+###############################################################################
+# ArgoCD installation values.
+#
+# HA where it matters (controller, repo-server, redis), single replica where it
+# does not (the UI). Notifications are on because a sync that fails silently is
+# the failure mode that costs the most.
+###############################################################################
+
+global:
+  domain: argocd.ivolve.example.com
+
+configs:
+  params:
+    # TLS terminates at the ALB and ingress-nginx; running it again inside the
+    # server means a redirect loop unless insecure is set.
+    server.insecure: true
+    application.namespaces: "argocd"
+
+  cm:
+    url: https://argocd.ivolve.example.com
+    # Applications with no owner become nobody's problem.
+    application.instanceLabelKey: argocd.argoproj.io/instance
+    timeout.reconciliation: 180s
+    exec.enabled: false            # no shell into pods from the ArgoCD UI
+
+    resource.exclusions: |
+      # Calico writes these constantly; watching them costs CPU for no signal.
+      - apiGroups: ["crd.projectcalico.org"]
+        kinds: ["IPAMBlock", "IPAMHandle", "BlockAffinity"]
+        clusters: ["*"]
+
+  rbac:
+    # Read-only by default. Every additional grant is explicit and lives in
+    # the AppProject roles.
+    policy.default: role:readonly
+    policy.csv: |
+      p, role:platform-admin, applications, *, */*, allow
+      p, role:platform-admin, clusters, *, *, allow
+      p, role:platform-admin, repositories, *, *, allow
+      p, role:platform-admin, projects, *, *, allow
+
+      p, role:developer, applications, get, */*, allow
+      p, role:developer, applications, sync, ivolve/ivolve-dev-*, allow
+      p, role:developer, logs, get, */*, allow
+
+      g, platform-engineering, role:platform-admin
+      g, developers, role:developer
+    scopes: "[groups, email]"
+
+controller:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+repoServer:
+  replicas: 2
+  # Manifest generation is the usual bottleneck on a repo with many overlays.
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 1Gi
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+server:
+  replicas: 2
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+      nginx.ingress.kubernetes.io/backend-protocol: HTTP
+    hostname: argocd.ivolve.example.com
+    tls: true
+
+applicationSet:
+  replicas: 2
+  metrics:
+    enabled: true
+    serviceMonitor:
+      enabled: true
+
+redis-ha:
+  # Redis is where ArgoCD caches manifest generation. A single instance means
+  # every restart triggers a full re-render of every application.
+  enabled: true
+
+notifications:
+  enabled: true
+  metrics:
+    enabled: true
+  notifiers:
+    service.slack: |
+      token: $slack-token
+  triggers:
+    trigger.on-sync-failed: |
+      - when: app.status.operationState.phase in ['Error', 'Failed']
+        send: [app-sync-failed]
+    trigger.on-health-degraded: |
+      - when: app.status.health.status == 'Degraded'
+        send: [app-health-degraded]
+  templates:
+    template.app-sync-failed: |
+      message: |
+        ArgoCD sync failed for {{.app.metadata.name}}
+        {{.app.status.operationState.message}}
+      slack:
+        attachments: |
+          [{"title": "{{.app.metadata.name}}", "color": "#E01E5A"}]
+    template.app-health-degraded: |
+      message: "{{.app.metadata.name}} is Degraded"
+      slack:
+        attachments: |
+          [{"title": "{{.app.metadata.name}}", "color": "#F4C430"}]
+  subscriptions:
+    - recipients: [slack:platform-alerts]
+      triggers: [on-sync-failed, on-health-degraded]
+
+dex:
+  # Disabled until an OIDC provider is wired in. Local admin plus RBAC groups
+  # cover the current team size.
+  enabled: false

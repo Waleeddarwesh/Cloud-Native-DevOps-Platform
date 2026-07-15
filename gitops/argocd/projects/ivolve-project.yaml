@@ -1,0 +1,89 @@
+# AppProject — the security boundary around what these Applications may do.
+#
+# Without one, every Application runs with ArgoCD's full cluster-admin
+# privileges. This scopes them to specific repositories, namespaces and
+# resource kinds.
+apiVersion: argoproj.io/v1alpha1
+kind: AppProject
+metadata:
+  name: ivolve
+  namespace: argocd
+spec:
+  description: iVolve platform workloads
+
+  # Only manifests from this repository may be deployed. A compromised
+  # developer laptop cannot point an Application at an attacker's repo.
+  sourceRepos:
+    - https://github.com/WaleedDarwesh/cloud-native-devops-platform.git
+
+  destinations:
+    - server: https://kubernetes.default.svc
+      namespace: ivolve
+    - server: https://kubernetes.default.svc
+      namespace: ivolve-dev
+    - server: https://kubernetes.default.svc
+      namespace: ivolve-staging
+    - server: https://kubernetes.default.svc
+      namespace: argocd
+
+  # Applications in this project may not create cluster-scoped objects except
+  # the namespaces they own. No ClusterRoleBindings, no CRDs, no PSPs.
+  clusterResourceWhitelist:
+    - group: ""
+      kind: Namespace
+
+  namespaceResourceWhitelist:
+    - group: ""
+      kind: "*"
+    - group: apps
+      kind: "*"
+    - group: batch
+      kind: "*"
+    - group: autoscaling
+      kind: "*"
+    - group: policy
+      kind: "*"
+    - group: networking.k8s.io
+      kind: "*"
+    - group: monitoring.coreos.com
+      kind: "*"
+    - group: external-secrets.io
+      kind: "*"
+    - group: cert-manager.io
+      kind: "*"
+
+  # RBAC is managed centrally by the platform team, not by an Application.
+  namespaceResourceBlacklist:
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRole
+    - group: rbac.authorization.k8s.io
+      kind: ClusterRoleBinding
+    - group: ""
+      kind: ResourceQuota
+
+  roles:
+    - name: developer
+      description: View applications and trigger a sync in non-production
+      policies:
+        - p, proj:ivolve:developer, applications, get, ivolve/*, allow
+        - p, proj:ivolve:developer, applications, sync, ivolve/ivolve-dev-*, allow
+        - p, proj:ivolve:developer, logs, get, ivolve/*, allow
+      groups:
+        - developers
+
+    - name: operator
+      description: Full control including production sync and rollback
+      policies:
+        - p, proj:ivolve:operator, applications, *, ivolve/*, allow
+      groups:
+        - platform-engineering
+
+  # A production sync out of hours is a deliberate act, not a background one.
+  syncWindows:
+    - kind: deny
+      schedule: "0 18 * * 5"      # Friday 18:00
+      duration: 62h               # through the weekend
+      applications:
+        - ivolve-prod
+      manualSync: true            # override remains possible for an incident
+      timeZone: UTC

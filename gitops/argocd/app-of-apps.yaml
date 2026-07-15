@@ -1,0 +1,35 @@
+# The root Application — the only object applied to the cluster imperatively.
+#
+# Everything else in the platform is a child of this. Apply it once and ArgoCD
+# adopts the rest from git; from then on, a change to what runs in the cluster
+# is a pull request, not a kubectl command.
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ivolve-platform
+  namespace: argocd
+  finalizers:
+    # Cascading delete: removing this Application removes its children rather
+    # than orphaning them into an unmanaged state nobody notices.
+    - resources-finalizer.argocd.argoproj.io
+spec:
+  project: ivolve
+
+  source:
+    repoURL: https://github.com/WaleedDarwesh/cloud-native-devops-platform.git
+    targetRevision: main
+    path: gitops/argocd/applications
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: argocd
+
+  syncPolicy:
+    automated:
+      # prune: an Application deleted from git is removed from the cluster.
+      # selfHeal: a manual kubectl edit is reverted on the next reconcile,
+      # which is what makes git the source of truth rather than a suggestion.
+      prune: true
+      selfHeal: true
+    syncOptions:
+      - CreateNamespace=false
