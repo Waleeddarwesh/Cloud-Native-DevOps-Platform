@@ -1,0 +1,254 @@
+/**
+ * iVolve delivery pipeline.
+ *
+ * Triggered by a GitHub webhook on push. The pipeline never touches the
+ * cluster: it builds, proves the artifact is safe, publishes an immutable
+ * image, and commits the new tag to the GitOps repository. ArgoCD does the
+ * deploying. That separation is what makes the cluster's state auditable —
+ * every change to what is running is a commit, by construction.
+ *
+ *   push -> test -> quality gate -> scan -> image -> scan image -> GitOps commit
+ *                                                                      |
+ *                                                            ArgoCD sync -> rollout
+ */
+
+@Library('ivolve-pipeline-library@main') _
+
+pipeline {
+    agent { label 'devops-agent' }
+
+    options {
+        // A hung pipeline holds an executor and blocks every other build.
+        timeout(time: 45, unit: 'MINUTES')
+        buildDiscarder(logRotator(numToKeepStr: '30', artifactNumToKeepStr: '10'))
+        disableConcurrentBuilds()
+        timestamps()
+        ansiColor('xterm')
+        skipDefaultCheckout(true)
+    }
+
+    triggers {
+        githubPush()
+    }
+
+    parameters {
+        choice(
+            name: 'ENVIRONMENT',
+            choices: ['dev', 'staging', 'prod'],
+            description: 'Target environment for the GitOps commit'
+        )
+        booleanParam(
+            name: 'SKIP_TESTS',
+            defaultValue: false,
+            description: 'Emergency use only — recorded in the build log'
+        )
+    }
+
+    environment {
+        SERVICE_NAME   = 'ivolve-api'
+        APP_DIR        = 'application/ivolve-api'
+        REGISTRY       = '111122223333.dkr.ecr.us-east-1.amazonaws.com/ivolve-prod'
+        GITOPS_REPO    = 'https://github.com/WaleedDarwesh/cloud-native-devops-platform.git'
+        SONAR_PROJECT  = 'ivolve-api'
+
+        // Tag is content-addressed to the commit, never 'latest'. A rollback is
+        // then a matter of pointing at a previous tag that still exists.
+        IMAGE_TAG      = "${env.BUILD_NUMBER}-${env.GIT_COMMIT_SHORT ?: 'dev'}"
+    }
+
+    stages {
+
+        stage('Checkout') {
+            steps {
+                script {
+                    def scmVars = checkout(scm)
+                    env.GIT_COMMIT_SHORT = scmVars.GIT_COMMIT.take(7)
+                    env.GIT_BRANCH_NAME  = scmVars.GIT_BRANCH.replaceAll('origin/', '')
+                    env.IMAGE_TAG        = "${env.BUILD_NUMBER}-${env.GIT_COMMIT_SHORT}"
+
+                    currentBuild.displayName = "#${env.BUILD_NUMBER} ${env.GIT_COMMIT_SHORT}"
+                    currentBuild.description = "${params.ENVIRONMENT} · ${env.GIT_BRANCH_NAME}"
+                }
+            }
+        }
+
+        stage('Build & Test') {
+            when { expression { !params.SKIP_TESTS } }
+            steps {
+                buildApp(
+                    workingDir: env.APP_DIR,
+                    tool: 'maven',
+                    runTests: true
+                )
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true,
+                          testResults: "${env.APP_DIR}/target/surefire-reports/*.xml"
+                    jacoco execPattern: "${env.APP_DIR}/target/jacoco.exec"
+                }
+            }
+        }
+
+        // Static analysis and dependency scanning run together: they are
+        // independent, and running them in parallel takes minutes off the
+        // feedback loop developers actually feel.
+        stage('Static Analysis') {
+            parallel {
+                stage('SonarQube') {
+                    steps {
+                        runSonarScan(
+                            workingDir:  env.APP_DIR,
+                            projectKey:  env.SONAR_PROJECT,
+                            serverName:  'sonarqube'
+                        )
+                    }
+                }
+
+                stage('Dependency & IaC Scan') {
+                    steps {
+                        trivyScan(
+                            target:      env.APP_DIR,
+                            scanType:    'fs',
+                            severity:    'HIGH,CRITICAL',
+                            failOnFound: true
+                        )
+                        trivyScan(
+                            target:      'infrastructure/terraform',
+                            scanType:    'config',
+                            severity:    'HIGH,CRITICAL',
+                            failOnFound: false   // report IaC findings, do not block
+                        )
+                    }
+                }
+            }
+        }
+
+        stage('Quality Gate') {
+            steps {
+                // The gate is the point: without it SonarQube is a dashboard
+                // nobody reads. abortPipeline means a regression cannot merge.
+                timeout(time: 10, unit: 'MINUTES') {
+                    waitForQualityGate abortPipeline: true
+                }
+            }
+        }
+
+        stage('Build Image') {
+            steps {
+                buildImage(
+                    workingDir:  env.APP_DIR,
+                    imageName:   "${env.REGISTRY}/${env.SERVICE_NAME}",
+                    imageTag:    env.IMAGE_TAG,
+                    dockerfile:  'Dockerfile',
+                    buildArgs: [
+                        'APP_VERSION': env.IMAGE_TAG,
+                        'GIT_COMMIT' : env.GIT_COMMIT_SHORT
+                    ]
+                )
+            }
+        }
+
+        stage('Scan Image') {
+            steps {
+                // Scanning after the build and before the push is deliberate:
+                // a vulnerable image never reaches the registry, so it can
+                // never be pulled by accident.
+                trivyScan(
+                    target:      "${env.REGISTRY}/${env.SERVICE_NAME}:${env.IMAGE_TAG}",
+                    scanType:    'image',
+                    severity:    'HIGH,CRITICAL',
+                    ignoreUnfixed: true,
+                    failOnFound: true
+                )
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'trivy-*.json,trivy-*.html',
+                                     allowEmptyArchive: true
+                    publishHTML(target: [
+                        reportDir:   '.',
+                        reportFiles: 'trivy-image.html',
+                        reportName:  'Trivy Image Scan',
+                        keepAll:     true,
+                        allowMissing: true
+                    ])
+                }
+            }
+        }
+
+        stage('Push Image') {
+            steps {
+                pushImage(
+                    imageName:      "${env.REGISTRY}/${env.SERVICE_NAME}",
+                    imageTag:       env.IMAGE_TAG,
+                    credentialsId:  'registry-credentials',
+                    // Also generate and publish an SBOM: knowing what shipped
+                    // is what makes the next CVE announcement answerable.
+                    generateSbom:   true
+                )
+            }
+        }
+
+        stage('Promote to GitOps') {
+            when {
+                anyOf {
+                    branch 'main'
+                    expression { params.ENVIRONMENT != 'prod' }
+                }
+            }
+            steps {
+                updateGitOpsRepo(
+                    repoUrl:        env.GITOPS_REPO,
+                    environment:    params.ENVIRONMENT,
+                    serviceName:    env.SERVICE_NAME,
+                    imageName:      "${env.REGISTRY}/${env.SERVICE_NAME}",
+                    imageTag:       env.IMAGE_TAG,
+                    credentialsId:  'github-credentials'
+                )
+            }
+        }
+
+        stage('Verify Rollout') {
+            when { expression { params.ENVIRONMENT != 'prod' } }
+            steps {
+                // Read-only verification. The pipeline observes the rollout
+                // ArgoCD performs; it never applies anything itself.
+                verifyRollout(
+                    namespace:      params.ENVIRONMENT == 'dev' ? 'ivolve-dev' : 'ivolve',
+                    deployment:     env.SERVICE_NAME,
+                    expectedImage:  "${env.REGISTRY}/${env.SERVICE_NAME}:${env.IMAGE_TAG}",
+                    timeoutMinutes: 10,
+                    credentialsId:  'kubeconfig'
+                )
+            }
+        }
+    }
+
+    post {
+        success {
+            notify(
+                status:  'success',
+                message: "${env.SERVICE_NAME}:${env.IMAGE_TAG} promoted to ${params.ENVIRONMENT}"
+            )
+        }
+        failure {
+            notify(
+                status:  'failure',
+                message: "${env.SERVICE_NAME} pipeline failed at stage: ${env.STAGE_NAME}"
+            )
+        }
+        unstable {
+            notify(status: 'unstable', message: "${env.SERVICE_NAME} build unstable")
+        }
+        always {
+            // Agents are reused; a dirty workspace is how one build poisons
+            // the next with stale artifacts.
+            cleanWs(
+                deleteDirs: true,
+                notFailBuild: true,
+                patterns: [[pattern: '**/target/**', type: 'INCLUDE']]
+            )
+        }
+    }
+}
