@@ -1,0 +1,303 @@
+###############################################################################
+# Platform alerting rules.
+#
+# Every rule here is intended to be actionable: if an alert fires and the
+# on-call engineer has nothing to do about it, the rule is a bug. Symptom-based
+# where possible (users are affected) rather than cause-based (a number moved).
+###############################################################################
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ivolve-platform-alerts
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ivolve-platform
+    prometheus: kube-prometheus-stack
+    role: alert-rules
+spec:
+  groups:
+
+    # ------------------------------------------------------------ user-facing
+    - name: ivolve.availability
+      interval: 30s
+      rules:
+
+        - alert: IvolveServiceDown
+          expr: |
+            sum by (service, namespace) (
+              up{namespace="ivolve", job=~"ivolve-.*"}
+            ) == 0
+          for: 2m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "{{ $labels.service }} has no healthy instances"
+            description: >-
+              Every replica of {{ $labels.service }} in {{ $labels.namespace }}
+              is unreachable to Prometheus. Users are almost certainly seeing
+              errors.
+            runbook_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform/blob/main/docs/runbooks.md#service-down"
+
+        - alert: IvolveHighErrorRate
+          # Ratio, not a raw count: 50 errors matters at 100 rps and does not
+          # at 100,000 rps.
+          expr: |
+            (
+              sum by (service) (rate(http_requests_total{namespace="ivolve", status=~"5.."}[5m]))
+              /
+              sum by (service) (rate(http_requests_total{namespace="ivolve"}[5m]))
+            ) > 0.05
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "{{ $labels.service }} is returning {{ $value | humanizePercentage }} errors"
+            description: >-
+              5xx rate above 5% for five minutes. Check recent deploys first:
+              `git log --oneline -5 kubernetes/overlays/prod/`
+            runbook_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform/blob/main/docs/runbooks.md#high-error-rate"
+
+        - alert: IvolveHighLatency
+          expr: |
+            histogram_quantile(0.99,
+              sum by (service, le) (rate(http_request_duration_seconds_bucket{namespace="ivolve"}[5m]))
+            ) > 2
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "{{ $labels.service }} p99 latency is {{ $value | humanizeDuration }}"
+            description: "p99 above the 2s objective for ten minutes."
+
+        # Burn-rate alert on the 99.9% availability objective. Fires when the
+        # error budget is being consumed fast enough to exhaust it in ~2 days,
+        # which is the signal worth waking someone for — not every blip.
+        - alert: IvolveErrorBudgetBurn
+          expr: |
+            (
+              sum(rate(http_requests_total{namespace="ivolve", status=~"5.."}[1h]))
+              /
+              sum(rate(http_requests_total{namespace="ivolve"}[1h]))
+            ) > (14.4 * 0.001)
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Error budget burning 14x faster than sustainable"
+            description: >-
+              At the current rate the monthly 99.9% budget is exhausted in
+              about two days. Stop deploying and investigate.
+
+    # ---------------------------------------------------------------- workloads
+    - name: ivolve.workloads
+      interval: 30s
+      rules:
+
+        - alert: PodCrashLooping
+          expr: |
+            increase(kube_pod_container_status_restarts_total{namespace=~"ivolve.*"}[15m]) > 3
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "{{ $labels.namespace }}/{{ $labels.pod }} is crash-looping"
+            description: >-
+              More than three restarts in fifteen minutes. Usually a bad image,
+              a missing Secret, or a failing liveness probe.
+              `kubectl -n {{ $labels.namespace }} logs {{ $labels.pod }} --previous`
+            runbook_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform/blob/main/docs/runbooks.md#crashloopbackoff"
+
+        - alert: DeploymentReplicasMismatch
+          expr: |
+            (
+              kube_deployment_spec_replicas{namespace=~"ivolve.*"}
+              != kube_deployment_status_replicas_available{namespace=~"ivolve.*"}
+            )
+          # Long `for`: a rolling update legitimately mismatches for minutes.
+          # Anything shorter alerts on every normal deploy.
+          for: 15m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "{{ $labels.deployment }} has been under-replicated for 15m"
+            description: >-
+              Desired {{ $labels.replicas }}, available fewer. A rollout is
+              stuck or pods cannot be scheduled.
+
+        - alert: PodMemoryNearLimit
+          expr: |
+            (
+              container_memory_working_set_bytes{namespace=~"ivolve.*", container!=""}
+              /
+              kube_pod_container_resource_limits{namespace=~"ivolve.*", resource="memory"}
+            ) > 0.90
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "{{ $labels.pod }} is at {{ $value | humanizePercentage }} of its memory limit"
+            description: "The next allocation spike will OOMKill this container."
+
+        - alert: HPAAtMaxReplicas
+          expr: |
+            kube_horizontalpodautoscaler_status_current_replicas{namespace=~"ivolve.*"}
+            >= kube_horizontalpodautoscaler_spec_max_replicas{namespace=~"ivolve.*"}
+          for: 15m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "{{ $labels.horizontalpodautoscaler }} is pinned at max replicas"
+            description: >-
+              The autoscaler has no headroom left. Either traffic has grown
+              past the ceiling or something is consuming CPU that should not be.
+
+        - alert: PersistentVolumeFillingUp
+          expr: |
+            (
+              kubelet_volume_stats_available_bytes{namespace=~"ivolve.*"}
+              /
+              kubelet_volume_stats_capacity_bytes{namespace=~"ivolve.*"}
+            ) < 0.15
+          for: 5m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "PVC {{ $labels.persistentvolumeclaim }} is {{ $value | humanizePercentage }} free"
+            description: "The volume supports expansion; grow it before it fills."
+
+    # ------------------------------------------------------------------ cluster
+    - name: ivolve.cluster
+      interval: 30s
+      rules:
+
+        - alert: KubeNodeNotReady
+          expr: |
+            kube_node_status_condition{condition="Ready", status="true"} == 0
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Node {{ $labels.node }} is NotReady"
+            description: >-
+              Pods on this node will be evicted after the toleration period.
+              Check the kubelet and containerd first.
+            runbook_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform/blob/main/docs/runbooks.md#node-notready"
+
+        - alert: EtcdInsufficientMembers
+          # etcd is the one component whose loss is unrecoverable without a
+          # restore, so this is the highest-priority alert in the platform.
+          expr: |
+            count(etcd_server_id) % 2 == 0 or count(up{job="kube-etcd"} == 1) < ((count(up{job="kube-etcd"}) + 1) / 2)
+          for: 3m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "etcd has lost quorum or is one member from losing it"
+            description: >-
+              The control plane is read-only or about to become so. Restore a
+              member immediately; do not restart the remaining ones.
+            runbook_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform/blob/main/docs/runbooks.md#etcd-quorum"
+
+        - alert: NodeDiskPressure
+          expr: |
+            kube_node_status_condition{condition="DiskPressure", status="true"} == 1
+          for: 5m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "Node {{ $labels.node }} is under disk pressure"
+            description: >-
+              The kubelet is evicting pods and refusing new ones. Usually
+              container image accumulation or unrotated logs.
+
+        - alert: NodeMemoryPressure
+          expr: |
+            (
+              1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)
+            ) > 0.90
+          for: 10m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Node {{ $labels.instance }} memory is {{ $value | humanizePercentage }} used"
+
+        - alert: NodeFilesystemFillingUp
+          # Predictive: extrapolates the current trend rather than waiting for
+          # the threshold. Gives hours of warning instead of minutes.
+          expr: |
+            predict_linear(node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs"}[6h], 24*3600) < 0
+            and
+            node_filesystem_avail_bytes{fstype!~"tmpfs|fuse.lxcfs"} / node_filesystem_size_bytes < 0.30
+          for: 1h
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "{{ $labels.instance }}:{{ $labels.mountpoint }} will fill within 24 hours"
+
+        - alert: CertificateExpiringSoon
+          expr: |
+            (certmanager_certificate_expiration_timestamp_seconds - time()) / 86400 < 14
+          for: 1h
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Certificate {{ $labels.name }} expires in {{ $value | humanize }} days"
+            description: >-
+              cert-manager renews at 30 days remaining. Reaching 14 means
+              renewal is failing — check the ACME challenge.
+
+    # --------------------------------------------------------------- delivery
+    - name: ivolve.delivery
+      interval: 60s
+      rules:
+
+        - alert: ArgoCDApplicationOutOfSync
+          expr: |
+            argocd_app_info{sync_status!="Synced"} == 1
+          for: 30m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "ArgoCD application {{ $labels.name }} has been OutOfSync for 30m"
+            description: >-
+              Either automated sync is failing or someone changed the cluster
+              by hand. With selfHeal enabled this should resolve on its own —
+              that it has not means the sync is erroring.
+
+        - alert: ArgoCDApplicationDegraded
+          expr: |
+            argocd_app_info{health_status="Degraded"} == 1
+          for: 10m
+          labels:
+            severity: critical
+            team: platform
+          annotations:
+            summary: "ArgoCD application {{ $labels.name }} is Degraded"
+            description: "The desired state was applied but the workload is unhealthy."
+
+        - alert: JenkinsBuildQueueBacklog
+          expr: |
+            jenkins_queue_size_value > 10
+          for: 20m
+          labels:
+            severity: warning
+            team: platform
+          annotations:
+            summary: "Jenkins queue has {{ $value }} waiting builds"
+            description: "Agents are saturated or offline; developer feedback is stalled."
