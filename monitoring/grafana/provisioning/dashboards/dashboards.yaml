@@ -1,0 +1,15 @@
+apiVersion: 1
+
+providers:
+  - name: ivolve
+    orgId: 1
+    folder: iVolve
+    type: file
+    # Editing in the UI is allowed for exploration, but the file wins on every
+    # restart. Dashboards are reviewed in git, not curated in a browser.
+    disableDeletion: true
+    allowUiUpdates: false
+    updateIntervalSeconds: 30
+    options:
+      path: /var/lib/grafana/dashboards/ivolve
+      foldersFromFilesStructure: false
