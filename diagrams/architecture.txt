@@ -1,0 +1,84 @@
+═══════════════════════════════════════════════════════════════════════════════
+  IVOLVE PLATFORM — HIGH-LEVEL ARCHITECTURE
+═══════════════════════════════════════════════════════════════════════════════
+
+                                  ┌──────────┐
+                                  │  Users   │
+                                  └────┬─────┘
+                                       │ HTTPS
+                                       ▼
+                              ┌──────────────────┐
+                              │    Route 53      │  DNS + health check
+                              │  ivolve.exa..com │
+                              └────────┬─────────┘
+                                       ▼
+                          ┌────────────────────────┐
+                          │  Application Load      │  TLS terminates here
+                          │  Balancer  (ACM cert)  │  HTTP → HTTPS 301
+                          └────────────┬───────────┘
+                                       │ NodePort 30080
+╔══════════════════════════════════════▼═══════════════════════════════════════╗
+║  AWS  ·  VPC 10.20.0.0/16  ·  us-east-1a / 1b / 1c                           ║
+║                                                                              ║
+║  ┌────────────────── PUBLIC SUBNETS (one per AZ) ─────────────────────────┐  ║
+║  │   ALB nodes        NAT Gateway ×3        Bastion (SSH jump host)       │  ║
+║  └────────────────────────────────┬───────────────────────────────────────┘  ║
+║                                   │                                          ║
+║  ┌──────────────── PRIVATE SUBNETS (one per AZ) ──────────────────────────┐  ║
+║  │                                                                        │  ║
+║  │   ┌─────────────── KUBEADM CLUSTER (Kubernetes 1.30) ──────────────┐   │  ║
+║  │   │                                                                │   │  ║
+║  │   │   CONTROL PLANE ×3            behind internal NLB :6443        │   │  ║
+║  │   │   ┌──────────────┐ ┌──────────────┐ ┌──────────────┐           │   │  ║
+║  │   │   │ kube-apiserv │ │ kube-apiserv │ │ kube-apiserv │           │   │  ║
+║  │   │   │ scheduler    │ │ scheduler    │ │ scheduler    │           │   │  ║
+║  │   │   │ controller-m │ │ controller-m │ │ controller-m │           │   │  ║
+║  │   │   │ etcd  ◄──────┼─┼─► etcd  ◄────┼─┼─► etcd       │  quorum   │   │  ║
+║  │   │   └──────────────┘ └──────────────┘ └──────────────┘           │   │  ║
+║  │   │        az-1a            az-1b            az-1c                 │   │  ║
+║  │   │                                                                │   │  ║
+║  │   │   WORKERS  (Auto Scaling Group, 3 → 12)                        │   │  ║
+║  │   │   ┌──────────────┐ ┌──────────────┐ ┌──────────────┐           │   │  ║
+║  │   │   │ containerd   │ │ containerd   │ │ containerd   │           │   │  ║
+║  │   │   │ kubelet      │ │ kubelet      │ │ kubelet      │           │   │  ║
+║  │   │   │ kube-proxy   │ │ kube-proxy   │ │ kube-proxy   │  IPVS     │   │  ║
+║  │   │   │ calico-node  │ │ calico-node  │ │ calico-node  │  VXLAN    │   │  ║
+║  │   │   ├──────────────┤ ├──────────────┤ ├──────────────┤           │   │  ║
+║  │   │   │ ingress-nginx│ │ ingress-nginx│ │              │           │   │  ║
+║  │   │   │ ivolve-api   │ │ ivolve-api   │ │ ivolve-api   │           │   │  ║
+║  │   │   │ storefront   │ │ storefront   │ │ storefront   │           │   │  ║
+║  │   │   │ prometheus   │ │ grafana      │ │ argocd       │           │   │  ║
+║  │   │   └──────────────┘ └──────────────┘ └──────────────┘           │   │  ║
+║  │   │        az-1a            az-1b            az-1c                 │   │  ║
+║  │   └────────────────────────────────────────────────────────────────┘   │  ║
+║  │                                                                        │  ║
+║  │   ┌──────────────── CI/CD HOST ─────────────────┐                      │  ║
+║  │   │  Jenkins controller + agents                │                      │  ║
+║  │   │  SonarQube (+ PostgreSQL)                   │                      │  ║
+║  │   │  Nexus Repository                           │                      │  ║
+║  │   │  Trivy                                      │                      │  ║
+║  │   └─────────────────────────────────────────────┘                      │  ║
+║  └────────────────────────────────┬───────────────────────────────────────┘  ║
+║                                   │ :3306                                    ║
+║  ┌──────────── DATABASE SUBNETS (isolated, no internet route) ──────────┐    ║
+║  │   RDS MySQL 8.0 — Multi-AZ primary + standby + read replica          │    ║
+║  └──────────────────────────────────────────────────────────────────────┘    ║
+║                                                                              ║
+║  MANAGED SERVICES                                                            ║
+║  ┌────────┐ ┌──────────┐ ┌───────────┐ ┌───────────┐ ┌──────┐ ┌──────────┐   ║
+║  │  ECR   │ │    S3    │ │  Secrets  │ │CloudWatch │ │ KMS  │ │  AWS     │   ║
+║  │immut.  │ │artifacts │ │  Manager  │ │  alarms   │ │      │ │  Backup  │   ║
+║  │ tags   │ │logs/bkup │ │           │ │ dashboard │ │      │ │vault lock│   ║
+║  └────────┘ └──────────┘ └───────────┘ └───────────┘ └──────┘ └──────────┘   ║
+╚══════════════════════════════════════════════════════════════════════════════╝
+
+
+  LAYER OWNERSHIP
+  ───────────────────────────────────────────────────────────────────────────
+   Terraform  →  VPC, subnets, EC2, ASG, ALB, RDS, ECR, S3, IAM, KMS,
+                 Route53, CloudWatch, Secrets Manager, AWS Backup
+   Ansible    →  OS hardening, containerd, kubeadm init/join, Calico,
+                 ingress-nginx, cert-manager, Jenkins, SonarQube, Nexus,
+                 kube-prometheus-stack, ArgoCD
+   ArgoCD     →  every workload manifest, continuously reconciled from git
+   Jenkins    →  build, test, scan, publish, commit the new tag — never deploy

@@ -1,0 +1,88 @@
+═══════════════════════════════════════════════════════════════════════════════
+  CI/CD PIPELINE — from a developer's push to a rolling update
+═══════════════════════════════════════════════════════════════════════════════
+
+   DEVELOPER
+      │  git push
+      ▼
+  ┌─────────────┐
+  │   GitHub    │
+  └──────┬──────┘
+         │  webhook  POST /github-webhook/
+         ▼
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  JENKINS  (controller schedules, agent executes)                         │
+  │                                                                          │
+  │   ① Checkout ──────────── resolve commit SHA → build tag  N-<sha7>       │
+  │        │                                                                 │
+  │   ② Build & Test ──────── mvn verify  ·  JUnit  ·  JaCoCo coverage       │
+  │        │                                                                 │
+  │        ├───────────────── ③a SonarQube ─── static analysis, new-code     │
+  │        │  (parallel)                        scope on branches and PRs    │
+  │        └───────────────── ③b Trivy fs ──── dependency CVEs               │
+  │                              Trivy config ─ Terraform / manifest policy  │
+  │        │                                                                 │
+  │   ④ QUALITY GATE ◄─────── SonarQube verdict                              │
+  │        │                   coverage ≥ 80%  ·  0 new vulns  ·  rating A   │
+  │        │                   ✗ FAIL → pipeline stops, nothing is published │
+  │        ▼                                                                 │
+  │   ⑤ Build image ───────── BuildKit, multi-stage, non-root, OCI labels    │
+  │        │                                                                 │
+  │   ⑥ Trivy image ───────── HIGH/CRITICAL → ✗ FAIL                         │
+  │        │                   scanned BEFORE the push, so a vulnerable      │
+  │        │                   image never reaches the registry at all       │
+  │        ▼                                                                 │
+  │   ⑦ Push ──────────────── ECR, immutable tag  ·  CycloneDX SBOM archived │
+  │        │                                                                 │
+  │   ⑧ GitOps commit ─────── kustomize edit set image → commit → push       │
+  │        │                                                                 │
+  │        └── Jenkins holds NO cluster write credential. Its blast radius   │
+  │            is a git branch. The pipeline ends here.                      │
+  └──────────────────────────────────┬───────────────────────────────────────┘
+                                     │
+                                     ▼
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  ARGOCD  (in-cluster, reconciles continuously)                           │
+  │                                                                          │
+  │   detects the commit → renders the overlay → diffs against live state    │
+  │        │                                                                 │
+  │        └─► applies the difference                                        │
+  └──────────────────────────────────┬───────────────────────────────────────┘
+                                     ▼
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  KUBERNETES  (kubeadm)                                                   │
+  │                                                                          │
+  │   Deployment rollout   maxUnavailable: 0   maxSurge: 1                   │
+  │                                                                          │
+  │      old  ██ ██ ██ ██                                                    │
+  │      new           ▓                 ← surge one pod                     │
+  │                    ▓ ready?  ────────── readiness probe passes           │
+  │      old  ██ ██ ██ ✕                 ← only then terminate one old pod   │
+  │           …repeat…                                                       │
+  │      new  ▓▓ ▓▓ ▓▓ ▓▓                                                    │
+  │                                                                          │
+  │   A bad image fails readiness → the rollout stalls with the OLD version  │
+  │   still serving 100% of traffic. No user ever sees it.                   │
+  └──────────────────────────────────┬───────────────────────────────────────┘
+                                     ▼
+  ┌──────────────────────────────────────────────────────────────────────────┐
+  │  OBSERVABILITY                                                           │
+  │   Prometheus scrapes  →  rules evaluate  →  Alertmanager routes          │
+  │   Grafana annotates the deploy on every dashboard                        │
+  │   Regression visible in error-rate and latency panels within ~1 minute   │
+  └──────────────────────────────────────────────────────────────────────────┘
+
+
+  WHERE THE PIPELINE CAN STOP, AND WHAT IT COSTS
+  ───────────────────────────────────────────────────────────────────────────
+   Stage             Fails on                          Blast radius
+   ─────────────────────────────────────────────────────────────────────────
+   Unit tests        any failing test                  nothing built
+   Quality gate      coverage / new vulns / rating     nothing built
+   Trivy fs          HIGH+ dependency CVE              nothing built
+   Trivy image       HIGH+ in the image layers         nothing published
+   GitOps push       branch protection, conflict       nothing deployed
+   ArgoCD sync       invalid manifest, missing CRD     previous version stays
+   Readiness probe   app unhealthy on start            previous version stays
+
+   Every gate fails *closed*: the previous known-good version keeps serving.
