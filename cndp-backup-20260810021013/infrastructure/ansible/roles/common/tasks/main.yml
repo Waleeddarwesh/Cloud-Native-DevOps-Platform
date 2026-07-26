@@ -1,0 +1,98 @@
+---
+# Baseline every host receives before it takes on a role: patched, time-synced,
+# hardened SSH, and a firewall that defaults to deny.
+
+- name: Set the hostname to the inventory name
+  ansible.builtin.hostname:
+    name: "{{ inventory_hostname }}"
+
+- name: Set the system timezone
+  community.general.timezone:
+    name: "{{ timezone }}"
+
+- name: Update the apt cache
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+
+- name: Install baseline packages
+  ansible.builtin.apt:
+    name:
+      - apt-transport-https
+      - ca-certificates
+      - curl
+      - gnupg
+      - jq
+      - unzip
+      - net-tools
+      - chrony
+      - python3-pip
+      - fail2ban
+      - auditd
+    state: present
+
+- name: Ensure chrony is running so certificates and tokens validate
+  ansible.builtin.systemd:
+    name: chrony
+    state: started
+    enabled: true
+
+# ------------------------------------------------------------- SSH hardening
+- name: Harden the SSH daemon
+  ansible.builtin.lineinfile:
+    path: /etc/ssh/sshd_config
+    regexp: "^#?{{ item.key }}"
+    line: "{{ item.key }} {{ item.value }}"
+    validate: "sshd -t -f %s"
+  loop:
+    - { key: PermitRootLogin, value: "{{ ssh_permit_root_login }}" }
+    - { key: PasswordAuthentication, value: "{{ ssh_password_authentication }}" }
+    - { key: PermitEmptyPasswords, value: "no" }
+    - { key: X11Forwarding, value: "no" }
+    - { key: MaxAuthTries, value: "3" }
+    - { key: ClientAliveInterval, value: "300" }
+    - { key: ClientAliveCountMax, value: "2" }
+  notify: Restart sshd
+
+- name: Enable unattended security upgrades
+  ansible.builtin.apt:
+    name: unattended-upgrades
+    state: present
+  when: enable_unattended_upgrades
+
+# Kubernetes packages are held in kubernetes-common; this makes the exclusion
+# explicit to anyone reading the upgrade config rather than implicit in dpkg.
+- name: Exclude Kubernetes packages from unattended upgrades
+  ansible.builtin.copy:
+    dest: /etc/apt/apt.conf.d/51-kubernetes-hold
+    content: |
+      Unattended-Upgrade::Package-Blacklist {
+          "kubelet";
+          "kubeadm";
+          "kubectl";
+          "containerd.io";
+      };
+    mode: "0644"
+  when: enable_unattended_upgrades
+
+- name: Enable auditd
+  ansible.builtin.systemd:
+    name: auditd
+    state: started
+    enabled: true
+  when: enable_auditd
+
+- name: Create the platform operator group
+  ansible.builtin.group:
+    name: platform
+    state: present
+
+- name: Raise the open file limit for container workloads
+  ansible.builtin.copy:
+    dest: /etc/security/limits.d/99-platform.conf
+    content: |
+      * soft nofile 65536
+      * hard nofile 65536
+      * soft nproc  32768
+      * hard nproc  32768
+    mode: "0644"

@@ -1,0 +1,190 @@
+---
+# Jenkins Configuration as Code.
+#
+# Everything a human would otherwise click is declared here. Secrets are read
+# from environment variables injected by systemd from Ansible Vault, so no
+# credential value appears in this file or in the Jenkins home directory in
+# plaintext.
+
+jenkins:
+  systemMessage: "iVolve Platform — CI/CD controller. Configuration is managed by Ansible; UI changes will be overwritten."
+  numExecutors: 0            # the controller never runs builds itself
+  mode: EXCLUSIVE            # jobs must request a labelled agent
+  labelString: "controller"
+  quietPeriod: 5
+  scmCheckoutRetryCount: 3
+
+  securityRealm:
+    local:
+      allowsSignup: false
+      users:
+        - id: "${JENKINS_ADMIN_USER}"
+          password: "${JENKINS_ADMIN_PASSWORD}"
+
+  # Role-based rather than matrix: developers can build and read, only the
+  # platform team can configure jobs or manage credentials.
+  authorizationStrategy:
+    roleBased:
+      roles:
+        global:
+          - name: "admin"
+            description: "Platform engineering — full control"
+            permissions:
+              - "Overall/Administer"
+            entries:
+              - user: "${JENKINS_ADMIN_USER}"
+          - name: "developer"
+            description: "Trigger builds and read results"
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "Job/Build"
+              - "Job/Cancel"
+              - "Job/Workspace"
+              - "View/Read"
+            entries:
+              - group: "developers"
+          - name: "auditor"
+            description: "Read-only access for review and compliance"
+            permissions:
+              - "Overall/Read"
+              - "Job/Read"
+              - "View/Read"
+            entries:
+              - group: "auditors"
+
+  remotingSecurity:
+    enabled: true
+
+  crumbIssuer:
+    standard:
+      excludeClientIPFromCrumb: false
+
+  nodes:
+    - permanent:
+        name: "devops-agent"
+        labelString: "devops-agent linux docker maven"
+        remoteFS: "/home/jenkins/agent"
+        numExecutors: 4
+        mode: EXCLUSIVE
+        retentionStrategy: "always"
+        launcher:
+          jnlp:
+            workDirSettings:
+              disabled: false
+              failIfWorkDirIsMissing: false
+
+security:
+  globalJobDslSecurityConfiguration:
+    useScriptSecurity: true
+  scriptApproval:
+    approvedSignatures:
+      - "method java.lang.String trim"
+
+unclassified:
+  location:
+    url: "https://jenkins.{{ platform_domain }}/"
+    adminAddress: "platform-oncall@{{ platform_domain }}"
+
+  # The shared library is loaded implicitly so pipelines only need @Library.
+  globalLibraries:
+    libraries:
+      - name: "ivolve-pipeline-library"
+        defaultVersion: "main"
+        implicit: false
+        allowVersionOverride: true
+        retriever:
+          modernSCM:
+            scm:
+              git:
+                remote: "{{ jenkins_shared_library_repo }}"
+                credentialsId: "github-credentials"
+
+  sonarGlobalConfiguration:
+    buildWrapperEnabled: true
+    installations:
+      - name: "sonarqube"
+        serverUrl: "http://{{ sonarqube_host }}:{{ sonarqube_port }}"
+        credentialsId: "sonarqube-token"
+
+  timestamper:
+    allPipelines: true
+
+  buildDiscarders:
+    configuredBuildDiscarders:
+      - "jobBuildDiscarder"
+      - simpleBuildDiscarder:
+          discarder:
+            logRotator:
+              numToKeepStr: "30"
+              artifactNumToKeepStr: "10"
+
+tool:
+  git:
+    installations:
+      - name: "Default"
+        home: "git"
+  maven:
+    installations:
+      - name: "maven-3.9"
+        properties:
+          - installSource:
+              installers:
+                - maven:
+                    id: "3.9.8"
+  jdk:
+    installations:
+      - name: "jdk-17"
+        properties:
+          - installSource:
+              installers:
+                - adoptOpenJdkInstaller:
+                    id: "jdk-17.0.11+9"
+
+credentials:
+  system:
+    domainCredentials:
+      - credentials:
+          - usernamePassword:
+              scope: GLOBAL
+              id: "github-credentials"
+              username: "${GITHUB_USER}"
+              password: "${GITHUB_TOKEN}"
+              description: "Pushes GitOps commits to the manifest repository"
+          - usernamePassword:
+              scope: GLOBAL
+              id: "registry-credentials"
+              username: "${REGISTRY_USER}"
+              password: "${REGISTRY_PASSWORD}"
+              description: "Container registry push access"
+          - string:
+              scope: GLOBAL
+              id: "sonarqube-token"
+              secret: "${SONARQUBE_TOKEN}"
+              description: "SonarQube analysis token"
+          - file:
+              scope: GLOBAL
+              id: "kubeconfig"
+              fileName: "kubeconfig"
+              secretBytes: "${KUBECONFIG_B64}"
+              description: "Read-only kubeconfig for deployment verification"
+
+jobs:
+  - script: >
+      multibranchPipelineJob('ivolve-api') {
+        branchSources {
+          git {
+            id('ivolve-api')
+            remote('{{ application_repo }}')
+            credentialsId('github-credentials')
+          }
+        }
+        factory {
+          workflowBranchProjectFactory {
+            scriptPath('jenkins/pipelines/Jenkinsfile')
+          }
+        }
+        orphanedItemStrategy {
+          discardOldItems { numToKeep(10) }
+        }
+      }

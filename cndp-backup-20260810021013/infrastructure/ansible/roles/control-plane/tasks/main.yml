@@ -1,0 +1,172 @@
+---
+# Initialises the first control plane node with kubeadm and joins any
+# additional control plane members. Idempotent: every task is guarded on the
+# admin.conf that only exists after a successful init.
+
+- name: Check whether this node is already part of a cluster
+  ansible.builtin.stat:
+    path: /etc/kubernetes/admin.conf
+  register: kubeadm_admin_conf
+
+- name: Determine the bootstrap node
+  ansible.builtin.set_fact:
+    is_bootstrap_node: "{{ inventory_hostname == groups['control_plane'][0] }}"
+
+# ---------------------------------------------------------------- kubeadm init
+- name: Ensure the audit log directory exists
+  ansible.builtin.file:
+    path: "{{ control_plane_audit_log_dir }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "0700"
+
+# Must land before `kubeadm init`: the API server refuses to start if the
+# audit policy referenced in its flags is missing.
+- name: Install the audit policy
+  ansible.builtin.copy:
+    src: audit-policy.yaml
+    dest: /etc/kubernetes/audit-policy.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  notify: Restart kubelet
+
+- name: Render the kubeadm cluster configuration
+  ansible.builtin.template:
+    src: kubeadm-config.yaml.j2
+    dest: /root/kubeadm-config.yaml
+    owner: root
+    group: root
+    mode: "0600"
+  when: is_bootstrap_node
+
+- name: Pre-pull control plane images
+  ansible.builtin.command:
+    cmd: kubeadm config images pull --config /root/kubeadm-config.yaml
+  when:
+    - is_bootstrap_node
+    - not kubeadm_admin_conf.stat.exists
+  changed_when: true
+
+- name: Initialise the cluster
+  ansible.builtin.command:
+    cmd: kubeadm init --config /root/kubeadm-config.yaml --upload-certs
+  register: kubeadm_init
+  when:
+    - is_bootstrap_node
+    - not kubeadm_admin_conf.stat.exists
+  changed_when: kubeadm_init.rc == 0
+
+- name: Wait for the API server to answer
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 6443
+    delay: 5
+    timeout: 300
+  when: is_bootstrap_node
+
+# ------------------------------------------------------------------- kubeconfig
+- name: Create the kubeconfig directory for the operator account
+  ansible.builtin.file:
+    path: "/home/{{ ansible_user }}/.kube"
+    state: directory
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: "0700"
+  when: is_bootstrap_node
+
+- name: Install admin.conf for the operator account
+  ansible.builtin.copy:
+    src: /etc/kubernetes/admin.conf
+    dest: "/home/{{ ansible_user }}/.kube/config"
+    remote_src: true
+    owner: "{{ ansible_user }}"
+    group: "{{ ansible_user }}"
+    mode: "0600"
+  when: is_bootstrap_node
+
+# ------------------------------------------------------- join tokens for peers
+# Tokens are generated fresh on every run and expire in 2 hours, so a leaked
+# playbook log cannot be replayed to join a rogue node tomorrow.
+- name: Generate a worker join command
+  ansible.builtin.command:
+    cmd: kubeadm token create --ttl 2h --print-join-command
+  register: worker_join_command
+  when: is_bootstrap_node
+  changed_when: false
+
+- name: Upload control plane certificates and capture the certificate key
+  ansible.builtin.command:
+    cmd: kubeadm init phase upload-certs --upload-certs
+  register: upload_certs
+  when:
+    - is_bootstrap_node
+    - groups['control_plane'] | length > 1
+  changed_when: false
+
+- name: Publish the join facts to the other nodes
+  ansible.builtin.set_fact:
+    kubeadm_worker_join: "{{ worker_join_command.stdout }}"
+    kubeadm_certificate_key: "{{ (upload_certs.stdout_lines | last | trim) if upload_certs.stdout is defined else '' }}"
+  when: is_bootstrap_node
+
+- name: Share the join facts with every host in the play
+  ansible.builtin.set_fact:
+    kubeadm_worker_join: "{{ hostvars[groups['control_plane'][0]].kubeadm_worker_join }}"
+    kubeadm_certificate_key: "{{ hostvars[groups['control_plane'][0]].kubeadm_certificate_key }}"
+  when: not is_bootstrap_node
+
+# ------------------------------------------------- additional control planes
+- name: Join the remaining control plane members
+  ansible.builtin.command:
+    cmd: >-
+      {{ kubeadm_worker_join }}
+      --control-plane
+      --certificate-key {{ kubeadm_certificate_key }}
+  when:
+    - not is_bootstrap_node
+    - not kubeadm_admin_conf.stat.exists
+  changed_when: true
+
+# --------------------------------------------------------------------- CNI
+- name: Install the Calico CNI plugin
+  ansible.builtin.include_role:
+    name: calico
+  when: is_bootstrap_node
+
+# --------------------------------------------------------------- add-ons
+- name: Install metrics-server
+  kubernetes.core.k8s:
+    state: present
+    src: "{{ item }}"
+    kubeconfig: /etc/kubernetes/admin.conf
+  loop:
+    - "https://github.com/kubernetes-sigs/metrics-server/releases/download/{{ metrics_server_version }}/components.yaml"
+  when: is_bootstrap_node
+
+- name: Wait for every node to report Ready
+  ansible.builtin.command:
+    cmd: kubectl wait --for=condition=Ready nodes --all --timeout=300s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  when: is_bootstrap_node
+  changed_when: false
+  retries: 3
+  delay: 20
+  register: nodes_ready
+  until: nodes_ready.rc == 0
+
+- name: Report cluster state
+  ansible.builtin.command:
+    cmd: kubectl get nodes -o wide
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  register: cluster_nodes
+  when: is_bootstrap_node
+  changed_when: false
+
+- name: Show cluster state
+  ansible.builtin.debug:
+    var: cluster_nodes.stdout_lines
+  when: is_bootstrap_node

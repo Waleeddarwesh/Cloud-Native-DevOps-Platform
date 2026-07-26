@@ -1,0 +1,125 @@
+---
+# SonarQube. The quality gate is what actually blocks a bad merge, so this is
+# a pipeline dependency, not a dashboard nobody reads.
+
+- name: Raise the kernel limits Elasticsearch requires
+  ansible.posix.sysctl:
+    name: "{{ item.key }}"
+    value: "{{ item.value }}"
+    sysctl_file: /etc/sysctl.d/99-sonarqube.conf
+    reload: true
+  loop:
+    # SonarQube embeds Elasticsearch; it refuses to start below these values.
+    - { key: vm.max_map_count, value: "524288" }
+    - { key: fs.file-max, value: "131072" }
+
+- name: Create the SonarQube data directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: "1000"
+    group: "1000"
+    mode: "0755"
+  loop:
+    - /opt/sonarqube/data
+    - /opt/sonarqube/logs
+    - /opt/sonarqube/extensions
+
+- name: Run the PostgreSQL backing store
+  community.docker.docker_container:
+    name: sonarqube-db
+    image: "postgres:15-alpine"
+    state: started
+    restart_policy: unless-stopped
+    env:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: "{{ vault_sonarqube_db_password }}"
+      POSTGRES_DB: sonarqube
+    volumes:
+      - /opt/sonarqube/postgres:/var/lib/postgresql/data
+    networks:
+      - name: "{{ cicd_network }}"
+
+- name: Run SonarQube
+  community.docker.docker_container:
+    name: sonarqube
+    image: "sonarqube:{{ sonarqube_version }}"
+    state: started
+    restart_policy: unless-stopped
+    env:
+      SONAR_JDBC_URL: "jdbc:postgresql://sonarqube-db:5432/sonarqube"
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: "{{ vault_sonarqube_db_password }}"
+      SONAR_WEB_JAVAOPTS: "-Xmx2g"
+    ports:
+      - "{{ sonarqube_port }}:9000"
+    volumes:
+      - /opt/sonarqube/data:/opt/sonarqube/data
+      - /opt/sonarqube/logs:/opt/sonarqube/logs
+      - /opt/sonarqube/extensions:/opt/sonarqube/extensions
+    ulimits:
+      - "nofile:131072:131072"
+      - "nproc:8192:8192"
+    networks:
+      - name: "{{ cicd_network }}"
+
+- name: Wait for SonarQube to report UP
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ sonarqube_port }}/api/system/status"
+    return_content: true
+  register: sonar_status
+  retries: 40
+  delay: 15
+  until: (sonar_status.json.status | default('')) == "UP"
+
+# The default admin password is public knowledge; changing it is part of
+# provisioning, not a follow-up ticket.
+- name: Replace the default admin password
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ sonarqube_port }}/api/users/change_password"
+    method: POST
+    user: admin
+    password: admin
+    force_basic_auth: true
+    body_format: form-urlencoded
+    body:
+      login: admin
+      previousPassword: admin
+      password: "{{ vault_sonarqube_admin_password }}"
+    status_code: [204, 401]
+  register: sonar_password
+  changed_when: sonar_password.status == 204
+  no_log: true
+
+- name: Apply the platform quality gate
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ sonarqube_port }}/api/qualitygates/create"
+    method: POST
+    user: admin
+    password: "{{ vault_sonarqube_admin_password }}"
+    force_basic_auth: true
+    body_format: form-urlencoded
+    body:
+      name: "{{ sonarqube_quality_gate_name }}"
+    status_code: [200, 400]
+  register: gate_create
+  changed_when: gate_create.status == 200
+  no_log: true
+
+- name: Define the quality gate conditions
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ sonarqube_port }}/api/qualitygates/create_condition"
+    method: POST
+    user: admin
+    password: "{{ vault_sonarqube_admin_password }}"
+    force_basic_auth: true
+    body_format: form-urlencoded
+    body:
+      gateName: "{{ sonarqube_quality_gate_name }}"
+      metric: "{{ item.metric }}"
+      op: "{{ item.op }}"
+      error: "{{ item.error }}"
+    status_code: [200, 400]
+  loop: "{{ sonarqube_quality_gate_conditions }}"
+  changed_when: false
+  no_log: true

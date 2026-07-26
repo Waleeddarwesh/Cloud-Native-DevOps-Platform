@@ -1,0 +1,6 @@
+---
+timezone: UTC
+ssh_permit_root_login: "no"
+ssh_password_authentication: "no"
+enable_unattended_upgrades: true
+enable_auditd: true

@@ -1,0 +1,6 @@
+---
+- name: Reload Prometheus configuration
+  ansible.builtin.uri:
+    url: "http://prometheus-operated.{{ monitoring_namespace }}.svc:9090/-/reload"
+    method: POST
+    status_code: 200

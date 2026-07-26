@@ -1,0 +1,90 @@
+---
+# Deploys kube-prometheus-stack into the cluster via Helm. Prometheus,
+# Alertmanager, Grafana, node-exporter and kube-state-metrics arrive together
+# with the CRDs the rest of the platform's ServiceMonitors depend on.
+
+- name: Create the monitoring namespace
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Namespace
+      metadata:
+        name: "{{ monitoring_namespace }}"
+        labels:
+          name: "{{ monitoring_namespace }}"
+          pod-security.kubernetes.io/enforce: privileged  # node-exporter needs host access
+          pod-security.kubernetes.io/audit: baseline
+
+- name: Store the Grafana admin credentials
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: Secret
+      metadata:
+        name: grafana-admin
+        namespace: "{{ monitoring_namespace }}"
+      type: Opaque
+      stringData:
+        admin-user: admin
+        admin-password: "{{ vault_grafana_admin_password }}"
+  no_log: true
+
+- name: Render the stack values
+  ansible.builtin.template:
+    src: kube-prometheus-values.yaml.j2
+    dest: /tmp/kube-prometheus-values.yaml
+    mode: "0600"
+
+- name: Install kube-prometheus-stack
+  kubernetes.core.helm:
+    name: kube-prometheus-stack
+    chart_ref: prometheus-community/kube-prometheus-stack
+    chart_version: "{{ kube_prometheus_stack_version }}"
+    release_namespace: "{{ monitoring_namespace }}"
+    create_namespace: false
+    kubeconfig: "{{ kubeconfig_path }}"
+    values_files:
+      - /tmp/kube-prometheus-values.yaml
+    wait: true
+    wait_timeout: 10m
+
+- name: Apply the platform alerting rules
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    src: "{{ item }}"
+  with_fileglob:
+    - "{{ playbook_dir }}/../../monitoring/prometheus/rules/*.yaml"
+
+- name: Import the platform Grafana dashboards
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: "{{ kubeconfig_path }}"
+    definition:
+      apiVersion: v1
+      kind: ConfigMap
+      metadata:
+        name: "grafana-dashboard-{{ item | basename | splitext | first }}"
+        namespace: "{{ monitoring_namespace }}"
+        labels:
+          # The Grafana sidecar watches for this label and loads the dashboard
+          # automatically, so adding one is a git commit, not a UI import.
+          grafana_dashboard: "1"
+      data:
+        "{{ item | basename }}": "{{ lookup('file', item) }}"
+  with_fileglob:
+    - "{{ playbook_dir }}/../../monitoring/grafana/dashboards/*.json"
+
+- name: Wait for Prometheus to become ready
+  ansible.builtin.command:
+    cmd: >-
+      kubectl wait --for=condition=Ready pod
+      -l app.kubernetes.io/name=prometheus
+      -n {{ monitoring_namespace }} --timeout=300s
+  environment:
+    KUBECONFIG: "{{ kubeconfig_path }}"
+  changed_when: false

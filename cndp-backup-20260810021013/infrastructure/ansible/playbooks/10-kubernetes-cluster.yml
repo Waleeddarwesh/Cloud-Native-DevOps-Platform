@@ -1,0 +1,76 @@
+---
+# Builds the kubeadm cluster: runtime, binaries, control plane, then workers.
+
+- name: Prepare every cluster node
+  hosts: kubernetes
+  become: true
+  gather_facts: true
+  any_errors_fatal: true      # a half-prepared node produces a broken join
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  roles:
+    - role: containerd
+      tags: [runtime, containerd]
+    - role: kubernetes-common
+      tags: [kubeadm, binaries]
+
+- name: Initialise the control plane
+  hosts: control_plane
+  become: true
+  gather_facts: true
+  # Serial: the first node runs `kubeadm init` and the rest join it. Running
+  # them in parallel would race for the etcd cluster.
+  serial: 1
+  any_errors_fatal: true
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  roles:
+    - role: control-plane
+      tags: [control-plane, kubeadm-init]
+
+- name: Join the workers
+  hosts: worker
+  become: true
+  gather_facts: true
+  # A third at a time so a bad join never takes the whole worker pool down.
+  serial: "33%"
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  roles:
+    - role: worker-node
+      tags: [worker, kubeadm-join]
+
+- name: Verify the cluster
+  hosts: "{{ groups['control_plane'][0] }}"
+  become: true
+  gather_facts: false
+
+  tasks:
+    - name: All nodes are Ready
+      ansible.builtin.command: kubectl get nodes --no-headers
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: nodes
+      changed_when: false
+      failed_when: "'NotReady' in nodes.stdout"
+
+    - name: System pods are Running
+      ansible.builtin.command: kubectl get pods -n kube-system --no-headers
+      environment:
+        KUBECONFIG: /etc/kubernetes/admin.conf
+      register: system_pods
+      changed_when: false
+      failed_when: >-
+        system_pods.stdout_lines
+        | select('search', 'Pending|CrashLoopBackOff|Error')
+        | list | length > 0
+
+    - name: Cluster summary
+      ansible.builtin.debug:
+        msg: "{{ nodes.stdout_lines }}"

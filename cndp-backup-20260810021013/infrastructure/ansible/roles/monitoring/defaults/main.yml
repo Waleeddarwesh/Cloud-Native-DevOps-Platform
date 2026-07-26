@@ -1,0 +1,11 @@
+---
+monitoring_namespace: monitoring
+kube_prometheus_stack_version: "61.3.2"
+kubeconfig_path: /etc/kubernetes/admin.conf
+
+prometheus_retention: 30d
+prometheus_retention_size: 45GB
+prometheus_storage_size: 50Gi
+grafana_storage_size: 10Gi
+alertmanager_storage_size: 5Gi
+storage_class: gp3

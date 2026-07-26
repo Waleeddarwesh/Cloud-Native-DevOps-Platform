@@ -1,0 +1,109 @@
+###############################################################################
+# Recording rules.
+#
+# Pre-compute the expressions dashboards and alerts evaluate constantly. A
+# Grafana panel that runs a 6-series histogram_quantile over 30 days is slow
+# enough to time out; the same query against a recorded series is instant.
+###############################################################################
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: ivolve-recording-rules
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/part-of: ivolve-platform
+    prometheus: kube-prometheus-stack
+    role: recording-rules
+spec:
+  groups:
+    - name: ivolve.recording.http
+      interval: 30s
+      rules:
+        - record: ivolve:http_requests:rate5m
+          expr: |
+            sum by (service, namespace) (
+              rate(http_requests_total{namespace=~"ivolve.*"}[5m])
+            )
+
+        - record: ivolve:http_errors:rate5m
+          expr: |
+            sum by (service, namespace) (
+              rate(http_requests_total{namespace=~"ivolve.*", status=~"5.."}[5m])
+            )
+
+        - record: ivolve:http_error_ratio:rate5m
+          expr: |
+            ivolve:http_errors:rate5m / ivolve:http_requests:rate5m
+
+        - record: ivolve:http_latency_p50:5m
+          expr: |
+            histogram_quantile(0.50,
+              sum by (service, le) (rate(http_request_duration_seconds_bucket{namespace=~"ivolve.*"}[5m])))
+
+        - record: ivolve:http_latency_p95:5m
+          expr: |
+            histogram_quantile(0.95,
+              sum by (service, le) (rate(http_request_duration_seconds_bucket{namespace=~"ivolve.*"}[5m])))
+
+        - record: ivolve:http_latency_p99:5m
+          expr: |
+            histogram_quantile(0.99,
+              sum by (service, le) (rate(http_request_duration_seconds_bucket{namespace=~"ivolve.*"}[5m])))
+
+    - name: ivolve.recording.slo
+      interval: 60s
+      rules:
+        # Availability against the 99.9% objective, over the windows the
+        # error-budget alerts and the exec dashboard both read.
+        - record: ivolve:availability:ratio1h
+          expr: |
+            1 - (
+              sum(rate(http_requests_total{namespace="ivolve", status=~"5.."}[1h]))
+              /
+              sum(rate(http_requests_total{namespace="ivolve"}[1h]))
+            )
+
+        - record: ivolve:availability:ratio30d
+          expr: |
+            1 - (
+              sum(rate(http_requests_total{namespace="ivolve", status=~"5.."}[30d]))
+              /
+              sum(rate(http_requests_total{namespace="ivolve"}[30d]))
+            )
+
+        # Fraction of the monthly error budget still unspent. Negative means
+        # the objective has already been missed this period.
+        - record: ivolve:error_budget_remaining:30d
+          expr: |
+            1 - (
+              (1 - ivolve:availability:ratio30d) / 0.001
+            )
+
+    - name: ivolve.recording.resources
+      interval: 60s
+      rules:
+        - record: ivolve:cpu_usage:rate5m
+          expr: |
+            sum by (namespace, pod) (
+              rate(container_cpu_usage_seconds_total{namespace=~"ivolve.*", container!=""}[5m])
+            )
+
+        - record: ivolve:memory_usage:bytes
+          expr: |
+            sum by (namespace, pod) (
+              container_memory_working_set_bytes{namespace=~"ivolve.*", container!=""}
+            )
+
+        # Requested vs allocatable: the number that answers "can this cluster
+        # take another service" without guessing.
+        - record: ivolve:cluster_cpu_requested:ratio
+          expr: |
+            sum(kube_pod_container_resource_requests{resource="cpu"})
+            /
+            sum(kube_node_status_allocatable{resource="cpu"})
+
+        - record: ivolve:cluster_memory_requested:ratio
+          expr: |
+            sum(kube_pod_container_resource_requests{resource="memory"})
+            /
+            sum(kube_node_status_allocatable{resource="memory"})

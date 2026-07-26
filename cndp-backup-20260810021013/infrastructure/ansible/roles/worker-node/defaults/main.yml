@@ -1,0 +1,3 @@
+---
+worker_node_labels:
+  workload: general

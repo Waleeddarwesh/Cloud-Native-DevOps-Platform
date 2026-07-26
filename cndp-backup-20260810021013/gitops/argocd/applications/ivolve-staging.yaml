@@ -1,0 +1,54 @@
+apiVersion: argoproj.io/v1alpha1
+kind: Application
+metadata:
+  name: ivolve-staging
+  namespace: argocd
+  finalizers:
+    - resources-finalizer.argocd.argoproj.io
+  annotations:
+    # Sync waves order the children: infrastructure before workloads.
+    argocd.argoproj.io/sync-wave: "10"
+spec:
+  project: ivolve
+
+  source:
+    repoURL: https://github.com/WaleedDarwesh/cloud-native-devops-platform.git
+    targetRevision: main
+    path: kubernetes/overlays/staging
+
+  destination:
+    server: https://kubernetes.default.svc
+    namespace: ivolve-staging
+
+  syncPolicy:
+    automated:
+      prune: true
+      # selfHeal reverts manual kubectl edits. In production this is the whole
+      # point: the cluster converges back to what was reviewed and merged.
+      selfHeal: true
+      allowEmpty: false
+
+    syncOptions:
+      - CreateNamespace=true
+      - PrunePropagationPolicy=foreground
+      - PruneLast=true
+      # Server-side apply avoids the last-applied-configuration annotation
+      # exceeding the 262kB limit on large CRD-heavy manifests.
+      - ServerSideApply=true
+
+    retry:
+      limit: 5
+      backoff:
+        duration: 15s
+        factor: 2
+        maxDuration: 5m
+
+  # The HPA owns the replica count at runtime. Without this, ArgoCD sees the
+  # scaled count as drift and fights the autoscaler on every reconcile.
+  ignoreDifferences:
+    - group: apps
+      kind: Deployment
+      jsonPointers:
+        - /spec/replicas
+
+  revisionHistoryLimit: 10

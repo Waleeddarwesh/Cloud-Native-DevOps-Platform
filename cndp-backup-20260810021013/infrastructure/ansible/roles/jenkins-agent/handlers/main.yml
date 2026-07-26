@@ -1,0 +1,6 @@
+---
+- name: Restart Jenkins agent
+  community.docker.docker_container:
+    name: jenkins-agent
+    state: started
+    restart: true

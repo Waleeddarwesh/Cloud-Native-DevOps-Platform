@@ -1,0 +1,123 @@
+---
+# kubeadm cluster configuration — rendered by Ansible, never hand-edited.
+# This file is the authoritative description of the control plane; recreating
+# the cluster from scratch means re-running kubeadm init against this config.
+
+apiVersion: kubeadm.k8s.io/v1beta3
+kind: InitConfiguration
+localAPIEndpoint:
+  advertiseAddress: {{ ansible_host }}
+  bindPort: 6443
+nodeRegistration:
+  criSocket: unix:///run/containerd/containerd.sock
+  name: {{ inventory_hostname }}
+  kubeletExtraArgs:
+    node-labels: "node.kubernetes.io/role=control-plane"
+  taints:
+    # Keep application workloads off the control plane. Workers carry the load;
+    # etcd latency is what suffers first when this taint is removed.
+    - key: node-role.kubernetes.io/control-plane
+      effect: NoSchedule
+
+---
+apiVersion: kubeadm.k8s.io/v1beta3
+kind: ClusterConfiguration
+kubernetesVersion: v{{ kubernetes_version }}
+clusterName: {{ cluster_name }}
+
+# Single stable address for kubectl and for `kubeadm join`. With three control
+# plane nodes this points at the internal NLB, so losing a node is invisible
+# to every client.
+controlPlaneEndpoint: "{{ control_plane_endpoint }}"
+
+networking:
+  podSubnet: {{ pod_network_cidr }}
+  serviceSubnet: {{ service_cidr }}
+  dnsDomain: {{ cluster_dns_domain }}
+
+apiServer:
+  certSANs:
+    - {{ ansible_host }}
+    - {{ inventory_hostname }}
+    - 127.0.0.1
+    - localhost
+    - kubernetes.default.svc
+    - "{{ control_plane_endpoint.split(':')[0] }}"
+  extraArgs:
+    # Audit every mutating call; this is the record used after an incident.
+    audit-log-path: /var/log/kubernetes/audit.log
+    audit-log-maxage: "30"
+    audit-log-maxbackup: "10"
+    audit-log-maxsize: "100"
+    audit-policy-file: /etc/kubernetes/audit-policy.yaml
+    # Node and RBAC authorizers together: a kubelet may only read the secrets
+    # belonging to pods actually scheduled on it.
+    authorization-mode: Node,RBAC
+    enable-admission-plugins: NodeRestriction,PodSecurity,ResourceQuota,LimitRanger,ServiceAccount
+    profiling: "false"
+    tls-min-version: VersionTLS12
+  extraVolumes:
+    - name: audit-policy
+      hostPath: /etc/kubernetes/audit-policy.yaml
+      mountPath: /etc/kubernetes/audit-policy.yaml
+      readOnly: true
+      pathType: File
+    - name: audit-log
+      hostPath: /var/log/kubernetes
+      mountPath: /var/log/kubernetes
+      pathType: DirectoryOrCreate
+
+controllerManager:
+  extraArgs:
+    bind-address: 0.0.0.0        # so Prometheus can scrape it
+    profiling: "false"
+    terminated-pod-gc-threshold: "100"
+
+scheduler:
+  extraArgs:
+    bind-address: 0.0.0.0
+    profiling: "false"
+
+etcd:
+  local:
+    dataDir: /var/lib/etcd
+    extraArgs:
+      listen-metrics-urls: http://0.0.0.0:2381
+
+---
+apiVersion: kubelet.config.k8s.io/v1beta1
+kind: KubeletConfiguration
+# Must match containerd's SystemdCgroup=true, or the kubelet and the runtime
+# disagree about cgroup ownership and pods hang in ContainerCreating.
+cgroupDriver: systemd
+serverTLSBootstrap: true
+rotateCertificates: true
+protectKernelDefaults: true
+readOnlyPort: 0
+authentication:
+  anonymous:
+    enabled: false
+  webhook:
+    enabled: true
+authorization:
+  mode: Webhook
+# Reserve headroom so a runaway pod cannot starve the kubelet itself.
+systemReserved:
+  cpu: 200m
+  memory: 512Mi
+kubeReserved:
+  cpu: 200m
+  memory: 512Mi
+evictionHard:
+  memory.available: "200Mi"
+  nodefs.available: "10%"
+
+---
+apiVersion: kubeproxy.config.k8s.io/v1alpha1
+kind: KubeProxyConfiguration
+# IPVS scales to far more Services than iptables before rule evaluation
+# becomes the bottleneck.
+mode: ipvs
+ipvs:
+  strictARP: true
+metricsBindAddress: 0.0.0.0:10249

@@ -1,0 +1,3 @@
+---
+kubeadm_reset_before_init: false
+control_plane_audit_log_dir: /var/log/kubernetes

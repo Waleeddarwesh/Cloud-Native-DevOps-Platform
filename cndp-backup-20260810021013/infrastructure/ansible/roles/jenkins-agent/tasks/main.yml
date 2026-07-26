@@ -1,0 +1,61 @@
+---
+# Jenkins agents run as containers so a build always starts from a known-clean
+# toolchain. The controller launches them; this role prepares the host.
+
+- name: Install Docker Engine
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - containerd.io
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Create the Jenkins agent user
+  ansible.builtin.user:
+    name: jenkins
+    shell: /bin/bash
+    home: /home/jenkins
+    groups: docker
+    append: true
+    state: present
+
+- name: Create the agent workspace
+  ansible.builtin.file:
+    path: /home/jenkins/agent
+    state: directory
+    owner: jenkins
+    group: jenkins
+    mode: "0750"
+
+- name: Build the agent image
+  community.docker.docker_image:
+    name: "{{ jenkins_agent_image }}"
+    tag: "{{ jenkins_agent_tag }}"
+    build:
+      path: "{{ jenkins_agent_build_context }}"
+      dockerfile: Dockerfile
+      pull: true
+    source: build
+    state: present
+
+- name: Run the inbound agent
+  community.docker.docker_container:
+    name: jenkins-agent
+    image: "{{ jenkins_agent_image }}:{{ jenkins_agent_tag }}"
+    state: started
+    restart_policy: unless-stopped
+    env:
+      JENKINS_URL: "http://{{ jenkins_controller_host }}:{{ jenkins_port }}"
+      JENKINS_AGENT_NAME: "devops-agent"
+      JENKINS_SECRET: "{{ vault_jenkins_agent_secret }}"
+      JENKINS_AGENT_WORKDIR: "/home/jenkins/agent"
+    volumes:
+      # Docker-outside-of-Docker: builds use the host daemon rather than a
+      # privileged nested one. Faster, and it avoids --privileged entirely.
+      - /var/run/docker.sock:/var/run/docker.sock
+      - /home/jenkins/agent:/home/jenkins/agent
+    # Never --privileged. Only the socket is shared, and the agent user is
+    # confined to the docker group.
+    privileged: false

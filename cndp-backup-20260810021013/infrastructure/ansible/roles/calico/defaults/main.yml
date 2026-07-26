@@ -1,0 +1,3 @@
+---
+calico_encapsulation: VXLANCrossSubnet
+calico_block_size: 26

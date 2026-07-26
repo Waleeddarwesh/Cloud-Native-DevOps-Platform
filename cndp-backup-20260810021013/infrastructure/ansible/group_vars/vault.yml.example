@@ -1,0 +1,24 @@
+---
+# Copy to group_vars/vault.yml and encrypt:
+#   ansible-vault encrypt group_vars/vault.yml
+#
+# Never commit the decrypted file. `.vault_pass` is gitignored; in CI the
+# password is injected from AWS Secrets Manager, not stored on disk.
+
+vault_jenkins_admin_user: admin
+vault_jenkins_admin_password: CHANGE_ME
+
+vault_sonarqube_admin_password: CHANGE_ME
+vault_sonarqube_token: CHANGE_ME
+
+vault_nexus_admin_password: CHANGE_ME
+
+vault_mysql_root_password: CHANGE_ME
+vault_mysql_app_password: CHANGE_ME
+
+vault_grafana_admin_password: CHANGE_ME
+
+vault_registry_username: CHANGE_ME
+vault_registry_password: CHANGE_ME
+
+vault_github_token: CHANGE_ME

@@ -1,0 +1,92 @@
+#!/usr/bin/env bash
+###############################################################################
+# Node bootstrap — brings a bare Ubuntu 22.04 instance to the point where
+# `kubeadm init` or `kubeadm join` can run. Ansible takes over from here.
+#
+# Kept idempotent so re-running it on an existing node is harmless.
+###############################################################################
+set -euo pipefail
+
+KUBERNETES_VERSION="${kubernetes_version}"
+CONTAINERD_VERSION="${containerd_version}"
+CLUSTER_NAME="${cluster_name}"
+
+log() { echo "[bootstrap] $*"; }
+
+# --------------------------------------------------------------- swap off
+# The kubelet refuses to start with swap enabled unless explicitly configured.
+log "disabling swap"
+swapoff -a
+sed -i '/ swap / s/^\(.*\)$/#\1/g' /etc/fstab
+
+# ------------------------------------------------------- kernel prerequisites
+log "loading kernel modules"
+cat <<'MODULES' >/etc/modules-load.d/k8s.conf
+overlay
+br_netfilter
+MODULES
+modprobe overlay
+modprobe br_netfilter
+
+# Bridged traffic must traverse iptables or Service routing silently breaks.
+log "applying sysctl settings"
+cat <<'SYSCTL' >/etc/sysctl.d/99-kubernetes.conf
+net.bridge.bridge-nf-call-iptables  = 1
+net.bridge.bridge-nf-call-ip6tables = 1
+net.ipv4.ip_forward                 = 1
+SYSCTL
+sysctl --system
+
+# ------------------------------------------------------------- containerd
+log "installing containerd $${CONTAINERD_VERSION}"
+apt-get update -y
+apt-get install -y ca-certificates curl gnupg apt-transport-https
+
+install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg |
+  gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+chmod a+r /etc/apt/keyrings/docker.gpg
+
+echo "deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu $(lsb_release -cs) stable" \
+  >/etc/apt/sources.list.d/docker.list
+
+apt-get update -y
+apt-get install -y containerd.io
+
+# SystemdCgroup must match the kubelet's cgroup driver, otherwise kubelet
+# and containerd disagree about resource accounting and pods stall.
+containerd config default >/etc/containerd/config.toml
+sed -i 's/SystemdCgroup = false/SystemdCgroup = true/' /etc/containerd/config.toml
+systemctl restart containerd
+systemctl enable containerd
+
+# ------------------------------------------------------------ kube binaries
+log "installing kubeadm/kubelet/kubectl $${KUBERNETES_VERSION}"
+K8S_MINOR="$(echo "$${KUBERNETES_VERSION}" | cut -d. -f1,2)"
+
+curl -fsSL "https://pkgs.k8s.io/core:/stable:/v$${K8S_MINOR}/deb/Release.key" |
+  gpg --dearmor -o /etc/apt/keyrings/kubernetes-apt-keyring.gpg
+
+echo "deb [signed-by=/etc/apt/keyrings/kubernetes-apt-keyring.gpg] https://pkgs.k8s.io/core:/stable:/v$${K8S_MINOR}/deb/ /" \
+  >/etc/apt/sources.list.d/kubernetes.list
+
+apt-get update -y
+apt-get install -y \
+  "kubelet=$${KUBERNETES_VERSION}-*" \
+  "kubeadm=$${KUBERNETES_VERSION}-*" \
+  "kubectl=$${KUBERNETES_VERSION}-*"
+
+# Pin the versions: an unattended upgrade that skips a minor version breaks the
+# cluster, and kubeadm upgrades must be driven deliberately.
+apt-mark hold kubelet kubeadm kubectl
+systemctl enable kubelet
+
+# ----------------------------------------------------------------- metadata
+# The node name must match the cloud provider's view of the instance.
+INSTANCE_ID="$(curl -fsSL -H "X-aws-ec2-metadata-token: $(
+  curl -fsSL -X PUT http://169.254.169.254/latest/api/token \
+    -H 'X-aws-ec2-metadata-token-ttl-seconds: 60'
+)" http://169.254.169.254/latest/meta-data/instance-id)"
+
+log "node $${INSTANCE_ID} ready to join cluster $${CLUSTER_NAME}"
+touch /var/lib/cloud/ivolve-bootstrap-complete

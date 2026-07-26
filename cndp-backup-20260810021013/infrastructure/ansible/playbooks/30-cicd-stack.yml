@@ -1,0 +1,36 @@
+---
+# Jenkins, SonarQube, Nexus and Trivy on the CI/CD host.
+
+- name: Provision the CI/CD stack
+  hosts: cicd
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  pre_tasks:
+    - name: Create the shared CI/CD docker network
+      community.docker.docker_network:
+        name: "{{ cicd_network }}"
+        state: present
+
+  roles:
+    - role: sonarqube
+      tags: [sonarqube, quality]
+    - role: nexus
+      tags: [nexus, artifacts]
+    - role: trivy
+      tags: [trivy, security]
+    - role: jenkins-controller
+      tags: [jenkins, ci]
+    - role: jenkins-agent
+      tags: [jenkins, agents]
+
+  post_tasks:
+    - name: Report the endpoints
+      ansible.builtin.debug:
+        msg:
+          - "Jenkins   : https://jenkins.{{ platform_domain }}"
+          - "SonarQube : https://sonarqube.{{ platform_domain }}"
+          - "Nexus     : https://nexus.{{ platform_domain }}"

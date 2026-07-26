@@ -1,0 +1,14 @@
+---
+jenkins_version: "2.462.1"
+jenkins_port: 8080
+jenkins_agent_port: 50000
+jenkins_plugin_manager_version: "2.13.2"
+jenkins_home: /var/lib/jenkins
+
+jenkins_shared_library_repo: "https://github.com/WaleedDarwesh/cloud-native-devops-platform.git"
+application_repo: "https://github.com/WaleedDarwesh/cloud-native-devops-platform.git"
+
+sonarqube_host: "127.0.0.1"
+sonarqube_port: 9000
+
+install_trivy: true

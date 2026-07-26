@@ -1,0 +1,14 @@
+[Service]
+Environment="JAVA_OPTS=-Djava.awt.headless=true -Djenkins.install.runSetupWizard=false -Dhudson.model.DirectoryBrowserSupport.CSP=\"sandbox; default-src 'none'; img-src 'self'; style-src 'self';\""
+Environment="CASC_JENKINS_CONFIG=/var/lib/jenkins/casc_configs/jenkins.yaml"
+Environment="JENKINS_PORT={{ jenkins_port }}"
+
+# Credentials are injected from Ansible Vault at service start; JCasC resolves
+# the ${...} placeholders from these variables. They never touch the filesystem.
+Environment="JENKINS_ADMIN_USER={{ vault_jenkins_admin_user }}"
+Environment="JENKINS_ADMIN_PASSWORD={{ vault_jenkins_admin_password }}"
+Environment="GITHUB_USER={{ vault_github_user | default('ivolve-ci') }}"
+Environment="GITHUB_TOKEN={{ vault_github_token }}"
+Environment="REGISTRY_USER={{ vault_registry_username }}"
+Environment="REGISTRY_PASSWORD={{ vault_registry_password }}"
+Environment="SONARQUBE_TOKEN={{ vault_sonarqube_token }}"

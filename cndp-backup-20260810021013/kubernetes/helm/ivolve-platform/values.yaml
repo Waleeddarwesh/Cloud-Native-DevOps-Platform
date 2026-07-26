@@ -1,0 +1,204 @@
+###############################################################################
+# Default values. Environment overrides live in values-<env>.yaml; nothing here
+# is environment-specific, so a missing override never silently deploys prod
+# settings to dev.
+###############################################################################
+
+global:
+  environment: production
+  domain: ivolve.example.com
+  imageRegistry: ""
+  imagePullSecrets: []
+  storageClass: gp3
+
+nameOverride: ""
+fullnameOverride: ""
+
+# ------------------------------------------------------------------- api
+api:
+  enabled: true
+  replicaCount: 3
+
+  image:
+    repository: ivolve-api
+    tag: ""            # falls back to .Chart.AppVersion
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 8080
+
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      # No CPU limit: CFS throttling on a JVM costs more in latency than the
+      # noisy-neighbour protection is worth.
+      memory: 1Gi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 12
+    targetCPUUtilizationPercentage: 70
+    targetMemoryUtilizationPercentage: 80
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+  probes:
+    liveness:
+      path: /actuator/health/liveness
+      periodSeconds: 15
+      failureThreshold: 3
+    readiness:
+      path: /actuator/health/readiness
+      periodSeconds: 10
+      failureThreshold: 2
+    startup:
+      path: /actuator/health/liveness
+      periodSeconds: 5
+      failureThreshold: 30
+
+  metrics:
+    enabled: true
+    path: /actuator/prometheus
+    serviceMonitor:
+      enabled: true
+      interval: 30s
+
+# ------------------------------------------------------------ storefront
+storefront:
+  enabled: true
+  replicaCount: 3
+
+  image:
+    repository: ivolve-storefront
+    tag: ""
+    pullPolicy: IfNotPresent
+
+  service:
+    type: ClusterIP
+    port: 80
+    targetPort: 3000
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 256Mi
+
+  autoscaling:
+    enabled: true
+    minReplicas: 3
+    maxReplicas: 10
+    targetCPUUtilizationPercentage: 70
+
+  podDisruptionBudget:
+    enabled: true
+    minAvailable: 2
+
+  probes:
+    liveness:
+      path: /healthz
+    readiness:
+      path: /readyz
+
+  persistence:
+    enabled: true
+    size: 10Gi
+
+  metrics:
+    enabled: true
+    path: /metrics
+    serviceMonitor:
+      enabled: true
+
+# -------------------------------------------------------------- database
+# Off by default: production uses RDS. Only environments without a managed
+# database turn this on.
+mysql:
+  enabled: false
+  image:
+    repository: mysql
+    tag: "8.0.37"
+  persistence:
+    size: 20Gi
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
+
+# --------------------------------------------------------------- config
+config:
+  APP_ENV: production
+  LOG_LEVEL: info
+  DB_HOST: ivolve-mysql
+  DB_USER: ivolve_app
+  DB_NAME: ivolve
+  DB_POOL_MAX: "20"
+
+# Values are never written here. The chart references an existing Secret that
+# External Secrets creates from AWS Secrets Manager.
+secrets:
+  existingSecret: ivolve-db
+  passwordKey: password
+
+# --------------------------------------------------------------- ingress
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+  tls:
+    enabled: true
+    secretName: ivolve-tls
+  paths:
+    - path: /api
+      pathType: Prefix
+      service: api
+    - path: /
+      pathType: Prefix
+      service: storefront
+
+# -------------------------------------------------------------- security
+podSecurityContext:
+  runAsNonRoot: true
+  runAsUser: 10001
+  runAsGroup: 10001
+  fsGroup: 10001
+  seccompProfile:
+    type: RuntimeDefault
+
+containerSecurityContext:
+  allowPrivilegeEscalation: false
+  readOnlyRootFilesystem: true
+  capabilities:
+    drop: ["ALL"]
+
+networkPolicy:
+  enabled: true
+
+serviceAccount:
+  create: true
+  # The workloads call no Kubernetes API; mounting a token would only widen
+  # the blast radius of a compromised pod.
+  automountServiceAccountToken: false
+  annotations: {}
+
+# ------------------------------------------------------------- scheduling
+nodeSelector: {}
+tolerations: []
+
+topologySpreadConstraints:
+  enabled: true
+  # ScheduleAnyway rather than DoNotSchedule: on a small cluster a strict
+  # constraint leaves pods Pending instead of merely unbalanced.
+  whenUnsatisfiable: ScheduleAnyway

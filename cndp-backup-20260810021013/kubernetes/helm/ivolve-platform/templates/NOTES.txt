@@ -1,0 +1,22 @@
+{{ .Chart.Name }} {{ .Chart.AppVersion }} deployed as release "{{ .Release.Name }}" in namespace "{{ .Release.Namespace }}".
+
+{{ if .Values.ingress.enabled -}}
+URL:  https://{{ .Values.global.domain }}
+{{- else -}}
+No ingress is enabled. Reach the service with:
+
+  kubectl -n {{ .Release.Namespace }} port-forward svc/{{ include "ivolve.fullname" . }}-storefront 8080:80
+{{- end }}
+
+Check the rollout:
+
+  kubectl -n {{ .Release.Namespace }} rollout status deploy/{{ include "ivolve.fullname" . }}-api
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+
+{{ if not .Values.mysql.enabled -}}
+This release expects an external database at {{ .Values.config.DB_HOST }}.
+Confirm the Secret "{{ .Values.secrets.existingSecret }}" exists before the pods
+report ready:
+
+  kubectl -n {{ .Release.Namespace }} get secret {{ .Values.secrets.existingSecret }}
+{{- end }}

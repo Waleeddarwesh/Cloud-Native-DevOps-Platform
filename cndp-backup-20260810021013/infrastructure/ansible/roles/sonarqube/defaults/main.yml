@@ -1,0 +1,15 @@
+---
+sonarqube_version: "10.6-community"
+sonarqube_port: 9000
+cicd_network: ivolve-cicd
+sonarqube_quality_gate_name: "iVolve Gate"
+
+# Conditions apply to new code only: legacy debt does not block today's fix,
+# but nothing new is allowed to make the codebase worse.
+sonarqube_quality_gate_conditions:
+  - { metric: new_coverage, op: LT, error: "80" }
+  - { metric: new_duplicated_lines_density, op: GT, error: "3" }
+  - { metric: new_security_rating, op: GT, error: "1" }      # A required
+  - { metric: new_reliability_rating, op: GT, error: "1" }
+  - { metric: new_maintainability_rating, op: GT, error: "1" }
+  - { metric: new_security_hotspots_reviewed, op: LT, error: "100" }

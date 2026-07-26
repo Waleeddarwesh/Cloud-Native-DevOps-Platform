@@ -1,0 +1,87 @@
+═══════════════════════════════════════════════════════════════════════════════
+  DEFENCE IN DEPTH — every layer assumes the one above it has failed
+═══════════════════════════════════════════════════════════════════════════════
+
+  ┌─────────────────────────────────────────────────────────────────────────┐
+  │ 1 · CODE                                                                │
+  │   SonarQube quality gate      new-code coverage ≥ 80%, security rating A │
+  │   Trivy fs scan               dependency CVEs, HIGH+ blocks the build    │
+  │   gitleaks                    secret scan before anything reaches remote │
+  │   Branch protection           no direct push to main, review required    │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 2 · SUPPLY CHAIN                                                        │
+  │   Multi-stage builds          build toolchain never ships in the runtime │
+  │   Non-root images             UID 10001, no shell, distroless-style base │
+  │   Trivy image scan            runs BEFORE the push — a vulnerable image  │
+  │                               never reaches the registry to be pulled    │
+  │   Immutable ECR tags          the digest behind a tag can never change   │
+  │   CycloneDX SBOM              "are we affected by CVE-X" is answerable   │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 3 · INFRASTRUCTURE                                                      │
+  │   Private subnets             no node has a public IP                    │
+  │   Bastion + SSM               single audited entry path                  │
+  │   Security groups by SG-ref   rules survive instance replacement         │
+  │   IMDSv2 required             blocks SSRF → credential theft             │
+  │   trivy config                Terraform policy scan in the pipeline      │
+  │   VPC flow logs               network forensics after the fact           │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 4 · IDENTITY                                                            │
+  │   No long-lived AWS keys      instance profiles only, short-lived creds  │
+  │   IAM scoped by resource+tag  volume actions require the cluster tag     │
+  │   MFA-gated operator role     humans assume, never hold, permissions     │
+  │   Secrets Manager + KMS       one place, rotated, never in a tfvars file │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 5 · CLUSTER                                                             │
+  │   RBAC, least privilege       CI can watch a rollout, not cause one      │
+  │   Node + RBAC authorizers     a kubelet reads only its own pods' secrets │
+  │   Pod Security: restricted    enforced at admission, not reported later  │
+  │   NodeRestriction admission   a compromised node cannot relabel itself   │
+  │   Audit policy                every exec, every RBAC change, recorded    │
+  │   ResourceQuota + LimitRange  one workload cannot starve the cluster     │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 6 · NETWORK                                                             │
+  │   NetworkPolicy default-deny  a new pod can reach nothing until allowed  │
+  │   Calico enforcement          policies are enforced, not merely declared │
+  │   Egress restricted           169.254.169.254 explicitly denied to pods  │
+  │   Database ingress by label   only the two app workloads reach :3306     │
+  │   TLS everywhere              ACM at the edge, cert-manager in-cluster   │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 7 · RUNTIME                                                             │
+  │   readOnlyRootFilesystem      no writable layer to drop a payload into   │
+  │   drop ALL capabilities       no CAP_NET_RAW, no CAP_SYS_ADMIN           │
+  │   allowPrivilegeEscalation=no setuid binaries cannot gain privilege      │
+  │   seccomp RuntimeDefault      the dangerous syscalls are unavailable     │
+  │   No service account token    a compromised pod holds no API credential  │
+  ├─────────────────────────────────────────────────────────────────────────┤
+  │ 8 · DATA                                                                │
+  │   KMS encryption at rest      EBS, RDS, S3, ECR, Secrets Manager         │
+  │   require_secure_transport    RDS rejects unencrypted connections        │
+  │   S3 TLS-only bucket policy   plaintext requests denied at the bucket    │
+  │   AWS Backup + vault lock     retention floor even an admin cannot lower │
+  │   Cross-region weekly copy    a regional failure does not take backups   │
+  └─────────────────────────────────────────────────────────────────────────┘
+
+
+  WHAT AN ATTACKER ACTUALLY HITS
+  ───────────────────────────────────────────────────────────────────────────
+
+   Compromised dependency  → Trivy blocks the build; nothing is published.
+
+   Compromised Jenkins     → holds a git token and an ECR push credential.
+                             No cluster write access at all. The worst case
+                             is a malicious commit — which is visible in the
+                             git history and revertible.
+
+   Compromised pod         → read-only filesystem, no capabilities, no service
+                             account token, no route to the metadata endpoint,
+                             egress limited to the database and :443.
+                             Lateral movement to another namespace is denied
+                             by NetworkPolicy.
+
+   Compromised node        → NodeRestriction prevents it relabelling itself or
+                             reading other nodes' secrets. IMDSv2 limits the
+                             credential to that node's scoped instance profile.
+
+   Stolen database creds   → RDS is unreachable from outside the VPC, accepts
+                             connections only from two security groups, and
+                             requires TLS. The credential rotates on a schedule.

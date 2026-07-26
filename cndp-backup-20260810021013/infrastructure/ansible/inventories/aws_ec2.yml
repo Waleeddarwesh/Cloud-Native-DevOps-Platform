@@ -1,0 +1,40 @@
+---
+# Dynamic inventory: hosts are discovered from EC2 tags, never written by hand.
+# A node replaced by the Auto Scaling Group is picked up on the next run with
+# no inventory edit, which is the whole point of tagging Role= in Terraform.
+plugin: amazon.aws.aws_ec2
+
+regions:
+  - us-east-1
+
+filters:
+  instance-state-name: running
+  "tag:Project": ivolve
+
+keyed_groups:
+  # Role=control-plane -> group "control_plane"
+  - key: tags.Role
+    prefix: ""
+    separator: ""
+  - key: tags.Environment
+    prefix: env
+    separator: "_"
+
+groups:
+  kubernetes: "'control-plane' in (tags.Role|default('')) or 'worker' in (tags.Role|default(''))"
+
+hostnames:
+  - private-ip-address
+
+compose:
+  ansible_host: private_ip_address
+  ansible_user: "'ubuntu'"
+  # Private nodes are reached through the bastion; the ProxyCommand is built
+  # from the bastion's public IP exported by Terraform.
+  ansible_ssh_common_args: >-
+    '-o ProxyCommand="ssh -W %h:%p -q ubuntu@' + lookup('env', 'IVOLVE_BASTION_IP') + '"'
+
+cache: true
+cache_plugin: jsonfile
+cache_timeout: 300
+cache_connection: /tmp/ansible_ec2_cache

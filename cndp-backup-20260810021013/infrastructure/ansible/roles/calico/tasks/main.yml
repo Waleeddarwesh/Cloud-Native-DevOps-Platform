@@ -1,0 +1,72 @@
+---
+# Calico as the CNI. Chosen over Flannel because NetworkPolicy enforcement is
+# a hard requirement of the platform's security model, and Flannel has none.
+
+- name: Install the Tigera operator
+  kubernetes.core.k8s:
+    state: present
+    src: "https://raw.githubusercontent.com/projectcalico/calico/{{ calico_version }}/manifests/tigera-operator.yaml"
+    kubeconfig: /etc/kubernetes/admin.conf
+    server_side_apply:
+      field_manager: ansible
+      force_conflicts: true
+
+- name: Wait for the operator deployment to become available
+  ansible.builtin.command:
+    cmd: >-
+      kubectl wait --for=condition=Available deployment/tigera-operator
+      -n tigera-operator --timeout=180s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+
+- name: Configure the Calico installation
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: /etc/kubernetes/admin.conf
+    definition:
+      apiVersion: operator.tigera.io/v1
+      kind: Installation
+      metadata:
+        name: default
+      spec:
+        calicoNetwork:
+          # Must match the podSubnet passed to kubeadm, or pods get addresses
+          # the API server does not expect and routing silently breaks.
+          ipPools:
+            - blockSize: 26
+              cidr: "{{ pod_network_cidr }}"
+              # VXLAN works everywhere; IPIP and BGP need underlay support that
+              # an AWS VPC does not provide without extra configuration.
+              encapsulation: VXLANCrossSubnet
+              natOutgoing: Enabled
+              nodeSelector: all()
+
+- name: Configure the Calico API server
+  kubernetes.core.k8s:
+    state: present
+    kubeconfig: /etc/kubernetes/admin.conf
+    definition:
+      apiVersion: operator.tigera.io/v1
+      kind: APIServer
+      metadata:
+        name: default
+      spec: {}
+
+- name: Wait for Calico to report ready
+  ansible.builtin.command:
+    cmd: >-
+      kubectl wait --for=condition=Ready tigerastatus/calico --timeout=300s
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+  changed_when: false
+  retries: 3
+  delay: 30
+  register: calico_ready
+  until: calico_ready.rc == 0
+
+- name: Install calicoctl for troubleshooting
+  ansible.builtin.get_url:
+    url: "https://github.com/projectcalico/calico/releases/download/{{ calico_version }}/calicoctl-linux-amd64"
+    dest: /usr/local/bin/calicoctl
+    mode: "0755"

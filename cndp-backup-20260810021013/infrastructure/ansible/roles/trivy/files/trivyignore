@@ -1,0 +1,7 @@
+# Accepted findings. Every entry needs an owner, a reason and an expiry —
+# an ignore file without expiry dates becomes a permanent blind spot.
+#
+# Format: CVE-ID  # owner / reason / review-by YYYY-MM-DD
+
+# Example:
+# CVE-2023-45853  # platform / zlib in base image, not reachable from our code / review-by 2026-10-01

@@ -1,0 +1,6 @@
+---
+jenkins_agent_image: ivolve/jenkins-agent
+jenkins_agent_tag: "1.0.0"
+jenkins_agent_build_context: /opt/ivolve/jenkins-agent
+jenkins_controller_host: "127.0.0.1"
+jenkins_port: 8080

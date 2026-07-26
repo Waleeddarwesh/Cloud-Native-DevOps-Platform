@@ -1,0 +1,12 @@
+---
+- name: Apply the baseline configuration to every host
+  hosts: all
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  roles:
+    - role: common
+      tags: [common, hardening]

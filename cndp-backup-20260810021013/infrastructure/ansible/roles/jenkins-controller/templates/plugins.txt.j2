@@ -1,0 +1,50 @@
+# Pinned plugin set for the iVolve controller.
+#
+# Versions are explicit on purpose: `--latest false` plus this file means the
+# controller rebuilt in six months is the controller running today. Bump these
+# deliberately, in a reviewed commit, not by accident.
+
+# --- configuration as code
+configuration-as-code:1836.vccda_4a_122a_a_e
+job-dsl:1.87
+
+# --- credentials
+credentials:1371.vfee6b_095f0a_3
+credentials-binding:681.vf91669a_32e45
+plain-credentials:183.va_de8f1dd5a_2b_
+
+# --- pipeline
+workflow-aggregator:596.v8c21c963d92d
+pipeline-stage-view:2.34
+pipeline-utility-steps:2.16.2
+pipeline-github-lib:61.v629f2cc41d83
+
+# --- source control
+git:5.2.2
+github:1.37.3
+github-branch-source:1789.v5b_0c0cea_18c3
+
+# --- build and quality
+docker-workflow:580.vc0c340686b_54
+sonar:2.17.2
+jacoco:3.3.5
+junit:1259.v8d0d0f43b_a_63
+warnings-ng:11.4.0
+htmlpublisher:1.36
+
+# --- authorization
+role-strategy:713.vb_b_74d3c5b_9f5
+matrix-auth:3.2.2
+
+# --- kubernetes
+kubernetes:4253.v7700d91739e5
+kubernetes-cli:1.12.1
+
+# --- operability
+timestamper:1.27
+ws-cleanup:0.46
+build-timeout:1.32
+ansicolor:1.0.4
+prometheus:2.5.3
+slack:684.v833089650554
+blueocean:1.27.14

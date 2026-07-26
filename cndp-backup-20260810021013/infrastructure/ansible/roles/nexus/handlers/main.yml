@@ -1,0 +1,6 @@
+---
+- name: Restart Nexus
+  community.docker.docker_container:
+    name: nexus
+    state: started
+    restart: true

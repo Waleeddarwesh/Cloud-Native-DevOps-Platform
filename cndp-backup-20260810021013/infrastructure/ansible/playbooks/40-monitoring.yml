@@ -1,0 +1,12 @@
+---
+- name: Deploy the observability stack
+  hosts: "{{ groups['control_plane'][0] }}"
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  roles:
+    - role: monitoring
+      tags: [monitoring, prometheus, grafana]

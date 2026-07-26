@@ -1,0 +1,47 @@
+---
+# Joins a worker to the cluster. The join command and token come from the
+# control-plane role's facts, so no token is ever written to a file.
+
+- name: Check whether this node has already joined
+  ansible.builtin.stat:
+    path: /etc/kubernetes/kubelet.conf
+  register: kubelet_conf
+
+- name: Fetch the join command from the bootstrap control plane node
+  ansible.builtin.set_fact:
+    kubeadm_worker_join: "{{ hostvars[groups['control_plane'][0]].kubeadm_worker_join }}"
+  when: not kubelet_conf.stat.exists
+
+- name: Join the cluster as a worker
+  ansible.builtin.command:
+    cmd: "{{ kubeadm_worker_join }} --node-name {{ inventory_hostname }}"
+  when: not kubelet_conf.stat.exists
+  changed_when: true
+  register: worker_join
+  # A join can race the API server coming back after a control plane restart.
+  retries: 3
+  delay: 15
+  until: worker_join.rc == 0
+
+- name: Ensure kubelet is running and enabled
+  ansible.builtin.systemd:
+    name: kubelet
+    state: started
+    enabled: true
+    daemon_reload: true
+
+# Labels are applied from the control plane: a worker has no kubeconfig with
+# permission to label itself, and that restriction is deliberate.
+- name: Label the node with its role and zone
+  kubernetes.core.k8s:
+    state: patched
+    kind: Node
+    name: "{{ inventory_hostname }}"
+    kubeconfig: /etc/kubernetes/admin.conf
+    definition:
+      metadata:
+        labels:
+          node-role.kubernetes.io/worker: ""
+          topology.kubernetes.io/zone: "{{ hostvars[inventory_hostname].placement.availability_zone | default('unknown') }}"
+          workload: general
+  delegate_to: "{{ groups['control_plane'][0] }}"

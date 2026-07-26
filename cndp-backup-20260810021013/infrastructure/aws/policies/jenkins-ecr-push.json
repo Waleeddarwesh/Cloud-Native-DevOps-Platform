@@ -1,0 +1,39 @@
+{
+  "Version": "2012-10-17",
+  "Statement": [
+    {
+      "Sid": "GetAuthorizationTokenIsAccountWide",
+      "Effect": "Allow",
+      "Action": "ecr:GetAuthorizationToken",
+      "Resource": "*",
+      "Comment": "This action does not support resource-level permissions; AWS requires *."
+    },
+    {
+      "Sid": "PushAndPullPlatformRepositoriesOnly",
+      "Effect": "Allow",
+      "Action": [
+        "ecr:BatchCheckLayerAvailability",
+        "ecr:GetDownloadUrlForLayer",
+        "ecr:BatchGetImage",
+        "ecr:InitiateLayerUpload",
+        "ecr:UploadLayerPart",
+        "ecr:CompleteLayerUpload",
+        "ecr:PutImage",
+        "ecr:DescribeImageScanFindings"
+      ],
+      "Resource": [
+        "arn:aws:ecr:us-east-1:111122223333:repository/ivolve-prod/*"
+      ]
+    },
+    {
+      "Sid": "NoDeletes",
+      "Effect": "Deny",
+      "Action": [
+        "ecr:DeleteRepository",
+        "ecr:BatchDeleteImage",
+        "ecr:DeleteRepositoryPolicy"
+      ],
+      "Resource": "*"
+    }
+  ]
+}

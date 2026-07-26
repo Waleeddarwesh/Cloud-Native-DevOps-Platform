@@ -1,0 +1,82 @@
+---
+# ArgoCD, then the single root Application that adopts everything else.
+
+- name: Install ArgoCD
+  hosts: "{{ groups['control_plane'][0] }}"
+  become: true
+  gather_facts: true
+
+  vars_files:
+    - ../group_vars/vault.yml
+
+  environment:
+    KUBECONFIG: /etc/kubernetes/admin.conf
+
+  tasks:
+    - name: Create the argocd namespace
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Namespace
+          metadata:
+            name: argocd
+
+    - name: Install ArgoCD via Helm
+      kubernetes.core.helm:
+        name: argocd
+        chart_ref: argo/argo-cd
+        release_namespace: argocd
+        chart_version: "{{ argocd_chart_version }}"
+        values_files:
+          - "{{ playbook_dir }}/../../../gitops/argocd/install/values.yaml"
+        wait: true
+        wait_timeout: 10m
+
+    - name: Register the GitOps repository credentials
+      kubernetes.core.k8s:
+        state: present
+        definition:
+          apiVersion: v1
+          kind: Secret
+          metadata:
+            name: ivolve-gitops-repo
+            namespace: argocd
+            labels:
+              argocd.argoproj.io/secret-type: repository
+          stringData:
+            type: git
+            url: "{{ gitops_repo_url }}"
+            username: "{{ vault_github_user | default('ivolve-ci') }}"
+            password: "{{ vault_github_token }}"
+      no_log: true
+
+    - name: Apply the AppProjects
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ item }}"
+      with_fileglob:
+        - "{{ playbook_dir }}/../../../gitops/argocd/projects/*.yaml"
+
+    # Only the root Application is applied imperatively. Everything else is
+    # adopted from git by that root app — which is what makes the cluster
+    # self-healing rather than merely "deployed once by Ansible".
+    - name: Apply the root Application
+      kubernetes.core.k8s:
+        state: present
+        src: "{{ playbook_dir }}/../../../gitops/argocd/app-of-apps.yaml"
+
+    - name: Wait for the root Application to sync
+      ansible.builtin.command:
+        cmd: >-
+          kubectl wait --for=jsonpath={.status.sync.status}=Synced
+          application/ivolve-platform -n argocd --timeout=600s
+      changed_when: false
+      register: root_sync
+      retries: 3
+      delay: 30
+      until: root_sync.rc == 0
+
+    - name: Report the ArgoCD endpoint
+      ansible.builtin.debug:
+        msg: "ArgoCD: https://argocd.{{ platform_domain }}"

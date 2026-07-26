@@ -1,0 +1,263 @@
+---
+# kube-prometheus-stack values. Rendered by Ansible so environment differences
+# (retention, storage size, alert routing) are one variable change, not a fork
+# of the file.
+
+fullnameOverride: kube-prometheus-stack
+
+# ------------------------------------------------------------------ Prometheus
+prometheus:
+  prometheusSpec:
+    retention: {{ prometheus_retention }}
+    # Belt and braces: whichever limit is hit first wins, so the PVC cannot
+    # fill and wedge the TSDB.
+    retentionSize: {{ prometheus_retention_size }}
+
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+
+    replicas: {{ prometheus_replicas | default(2) }}
+
+    # Empty selectors mean "watch every namespace". Without this, a
+    # ServiceMonitor created by a team in their own namespace is silently
+    # ignored — one of the most common ways monitoring quietly stops working.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+    probeSelectorNilUsesHelmValues: false
+
+    externalLabels:
+      cluster: {{ cluster_name }}
+      environment: {{ environment | default('prod') }}
+
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ prometheus_storage_size }}
+
+    resources:
+      requests:
+        cpu: 500m
+        memory: 2Gi
+      limits:
+        memory: 4Gi
+
+    securityContext:
+      runAsNonRoot: true
+      runAsUser: 65534
+      fsGroup: 65534
+
+    # Spread replicas across nodes so losing one node does not blind the
+    # platform at exactly the moment monitoring matters most.
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: prometheus
+            topologyKey: kubernetes.io/hostname
+
+# ---------------------------------------------------------------- Alertmanager
+alertmanager:
+  alertmanagerSpec:
+    replicas: {{ alertmanager_replicas | default(2) }}
+    retention: 120h
+
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: {{ storage_class }}
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: {{ alertmanager_storage_size }}
+
+    resources:
+      requests:
+        cpu: 100m
+        memory: 256Mi
+      limits:
+        memory: 512Mi
+
+  config:
+    global:
+      resolve_timeout: 5m
+
+    route:
+      receiver: platform-default
+      group_by: ["alertname", "namespace", "severity"]
+      # Wait for related alerts to arrive before paging: a node failure
+      # produces a dozen symptoms, and they should be one notification.
+      group_wait: 30s
+      group_interval: 5m
+      repeat_interval: 4h
+
+      routes:
+        - receiver: platform-critical
+          matchers: ["severity = critical"]
+          group_wait: 10s
+          repeat_interval: 1h
+          continue: false
+
+        - receiver: platform-warning
+          matchers: ["severity = warning"]
+          repeat_interval: 12h
+
+        # Watchdog fires constantly by design; a dead-man's switch elsewhere
+        # alerts if it ever stops, proving the pipeline is alive.
+        - receiver: "null"
+          matchers: ["alertname = Watchdog"]
+
+    inhibit_rules:
+      # If a whole node is down, do not also page for every pod on it.
+      - source_matchers: ["severity = critical"]
+        target_matchers: ["severity = warning"]
+        equal: ["alertname", "namespace"]
+
+      - source_matchers: ["alertname = KubeNodeNotReady"]
+        target_matchers: ["alertname =~ Kube(Pod|Deployment).*"]
+        equal: ["node"]
+
+    receivers:
+      - name: "null"
+
+      - name: platform-default
+        slack_configs:
+          - api_url: "{{ vault_slack_webhook | default('') }}"
+            channel: "#platform-alerts"
+            title: "{% raw %}{{ .CommonLabels.alertname }}{% endraw %}"
+            text: "{% raw %}{{ range .Alerts }}{{ .Annotations.summary }}\n{{ .Annotations.description }}\n{{ end }}{% endraw %}"
+            send_resolved: true
+
+      - name: platform-critical
+        slack_configs:
+          - api_url: "{{ vault_slack_webhook | default('') }}"
+            channel: "#platform-critical"
+            send_resolved: true
+{% if vault_pagerduty_key is defined %}
+        pagerduty_configs:
+          - routing_key: "{{ vault_pagerduty_key }}"
+            severity: critical
+{% endif %}
+
+      - name: platform-warning
+        slack_configs:
+          - api_url: "{{ vault_slack_webhook | default('') }}"
+            channel: "#platform-alerts"
+            send_resolved: true
+
+# --------------------------------------------------------------------- Grafana
+grafana:
+  replicas: 1
+
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+
+  persistence:
+    enabled: true
+    storageClassName: {{ storage_class }}
+    size: {{ grafana_storage_size }}
+
+  # Dashboards are loaded from ConfigMaps labelled grafana_dashboard=1, so a
+  # dashboard change is reviewed in git rather than edited in the UI.
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      searchNamespace: ALL
+    datasources:
+      enabled: true
+      label: grafana_datasource
+
+  grafana.ini:
+    server:
+      root_url: "https://grafana.{{ platform_domain }}"
+    security:
+      cookie_secure: true
+      disable_gravatar: true
+    auth.anonymous:
+      enabled: false
+    analytics:
+      reporting_enabled: false
+
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi
+
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts:
+      - "grafana.{{ platform_domain }}"
+    tls:
+      - secretName: grafana-tls
+        hosts:
+          - "grafana.{{ platform_domain }}"
+
+# --------------------------------------------------------------- exporters
+nodeExporter:
+  enabled: true
+
+prometheus-node-exporter:
+  # DaemonSet: one exporter per node, tolerating every taint so control plane
+  # nodes are not a blind spot.
+  tolerations:
+    - operator: Exists
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 128Mi
+
+kubeStateMetrics:
+  enabled: true
+
+kube-state-metrics:
+  metricLabelsAllowlist:
+    - pods=[app.kubernetes.io/name,app.kubernetes.io/version]
+    - deployments=[app.kubernetes.io/name]
+
+# kubeadm exposes these on 0.0.0.0 per the cluster config, so the stack can
+# scrape them. On a managed control plane these would be disabled.
+kubeControllerManager:
+  enabled: true
+  service:
+    port: 10257
+    targetPort: 10257
+
+kubeScheduler:
+  enabled: true
+  service:
+    port: 10259
+    targetPort: 10259
+
+kubeEtcd:
+  enabled: true
+  service:
+    port: 2381
+    targetPort: 2381
+
+kubeProxy:
+  enabled: true
+
+defaultRules:
+  create: true
+  rules:
+    etcd: true
+    kubeApiserver: true
+    kubeControllerManager: true
+    kubeScheduler: true
+    kubelet: true
+    node: true

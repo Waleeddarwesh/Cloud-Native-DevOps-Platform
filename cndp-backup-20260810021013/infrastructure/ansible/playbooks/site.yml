@@ -1,0 +1,25 @@
+---
+# Full platform build. Ordering matters: the cluster must exist before the
+# add-ons that live inside it.
+#
+#   ansible-playbook playbooks/site.yml
+#
+# Individual stages are runnable on their own via --tags.
+
+- import_playbook: 00-baseline.yml
+  tags: [baseline]
+
+- import_playbook: 10-kubernetes-cluster.yml
+  tags: [kubernetes, cluster]
+
+- import_playbook: 20-cluster-addons.yml
+  tags: [addons, ingress]
+
+- import_playbook: 30-cicd-stack.yml
+  tags: [cicd, jenkins]
+
+- import_playbook: 40-monitoring.yml
+  tags: [monitoring, observability]
+
+- import_playbook: 50-gitops.yml
+  tags: [gitops, argocd]

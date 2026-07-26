@@ -1,0 +1,6 @@
+---
+- name: Restart SonarQube
+  community.docker.docker_container:
+    name: sonarqube
+    state: started
+    restart: true

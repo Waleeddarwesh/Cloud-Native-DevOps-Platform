@@ -1,0 +1,73 @@
+---
+# Nexus Repository. Two jobs: host internal release artifacts, and proxy
+# Maven Central and Docker Hub so a build does not depend on the public
+# internet being reachable and fast.
+
+- name: Create the Nexus data directory
+  ansible.builtin.file:
+    path: /opt/nexus/data
+    state: directory
+    owner: "200"        # the uid the sonatype image runs as
+    group: "200"
+    mode: "0755"
+
+- name: Run Nexus
+  community.docker.docker_container:
+    name: nexus
+    image: "sonatype/nexus3:{{ nexus_version }}"
+    state: started
+    restart_policy: unless-stopped
+    env:
+      INSTALL4J_ADD_VM_PARAMS: "-Xms2g -Xmx2g -XX:MaxDirectMemorySize=3g"
+    ports:
+      - "{{ nexus_port }}:8081"
+      - "{{ nexus_docker_port }}:{{ nexus_docker_port }}"
+    volumes:
+      - /opt/nexus/data:/nexus-data
+    networks:
+      - name: "{{ cicd_network }}"
+
+- name: Wait for Nexus to answer
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ nexus_port }}/service/rest/v1/status"
+    status_code: 200
+  register: nexus_status
+  retries: 40
+  delay: 15
+  until: nexus_status.status == 200
+
+- name: Read the generated admin password
+  ansible.builtin.slurp:
+    src: /opt/nexus/data/admin.password
+  register: nexus_initial_password
+  failed_when: false
+  no_log: true
+
+- name: Replace the generated admin password
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ nexus_port }}/service/rest/v1/security/users/admin/change-password"
+    method: PUT
+    user: admin
+    password: "{{ nexus_initial_password.content | b64decode | trim }}"
+    force_basic_auth: true
+    headers:
+      Content-Type: "text/plain"
+    body: "{{ vault_nexus_admin_password }}"
+    status_code: [204, 400, 401]
+  when: nexus_initial_password.content is defined
+  changed_when: false
+  no_log: true
+
+- name: Create the proxy and hosted repositories
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ nexus_port }}/service/rest/v1/repositories/{{ item.type }}/{{ item.format }}"
+    method: POST
+    user: admin
+    password: "{{ vault_nexus_admin_password }}"
+    force_basic_auth: true
+    body_format: json
+    body: "{{ item.body }}"
+    status_code: [201, 400]
+  loop: "{{ nexus_repositories }}"
+  changed_when: false
+  no_log: true

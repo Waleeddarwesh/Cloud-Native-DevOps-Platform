@@ -1,0 +1,144 @@
+---
+# Jenkins controller, configured entirely as code.
+#
+# There is no click-through setup: plugins, security realm, credentials, agents
+# and jobs all come from JCasC, so rebuilding the controller from scratch
+# produces the identical instance.
+
+- name: Install the Java runtime Jenkins requires
+  ansible.builtin.apt:
+    name:
+      - openjdk-17-jdk-headless
+      - fontconfig
+      - acl
+    state: present
+    update_cache: true
+
+- name: Install the Jenkins repository key
+  ansible.builtin.get_url:
+    url: https://pkg.jenkins.io/debian-stable/jenkins.io-2023.key
+    dest: /usr/share/keyrings/jenkins-keyring.asc
+    mode: "0644"
+
+- name: Add the Jenkins apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/usr/share/keyrings/jenkins-keyring.asc] https://pkg.jenkins.io/debian-stable binary/"
+    filename: jenkins
+    state: present
+
+- name: Install Jenkins
+  ansible.builtin.apt:
+    name: "jenkins={{ jenkins_version }}"
+    state: present
+    update_cache: true
+  notify: Restart Jenkins
+
+- name: Create the Jenkins configuration directories
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: directory
+    owner: jenkins
+    group: jenkins
+    mode: "0750"
+  loop:
+    - /var/lib/jenkins/casc_configs
+    - /var/lib/jenkins/init.groovy.d
+    - /var/lib/jenkins/secrets
+
+# --------------------------------------------------------------- JCasC
+- name: Render the Configuration-as-Code definition
+  ansible.builtin.template:
+    src: jenkins.yaml.j2
+    dest: /var/lib/jenkins/casc_configs/jenkins.yaml
+    owner: jenkins
+    group: jenkins
+    mode: "0640"
+  notify: Restart Jenkins
+
+- name: Point Jenkins at the JCasC file and skip the setup wizard
+  ansible.builtin.template:
+    src: jenkins.override.conf.j2
+    dest: /etc/systemd/system/jenkins.service.d/override.conf
+    mode: "0644"
+  notify:
+    - Reload systemd
+    - Restart Jenkins
+
+# ------------------------------------------------------------- plugins
+# Pinned versions: an unpinned plugin set means the controller you rebuild in
+# six months is not the controller you are running today.
+- name: Install the Jenkins plugin manager
+  ansible.builtin.get_url:
+    url: "https://github.com/jenkinsci/plugin-installation-manager-tool/releases/download/{{ jenkins_plugin_manager_version }}/jenkins-plugin-manager-{{ jenkins_plugin_manager_version }}.jar"
+    dest: /opt/jenkins-plugin-manager.jar
+    mode: "0644"
+
+- name: Render the plugin list
+  ansible.builtin.template:
+    src: plugins.txt.j2
+    dest: /var/lib/jenkins/plugins.txt
+    owner: jenkins
+    group: jenkins
+    mode: "0640"
+  register: plugin_list
+
+- name: Install the pinned plugin set
+  ansible.builtin.command:
+    cmd: >-
+      java -jar /opt/jenkins-plugin-manager.jar
+      --war /usr/share/java/jenkins.war
+      --plugin-file /var/lib/jenkins/plugins.txt
+      --plugin-download-directory /var/lib/jenkins/plugins
+      --latest false
+  register: plugin_install
+  changed_when: "'Done' in plugin_install.stdout or 'Downloaded' in plugin_install.stdout"
+  when: plugin_list.changed
+  notify: Restart Jenkins
+
+- name: Fix ownership on the plugin directory
+  ansible.builtin.file:
+    path: /var/lib/jenkins/plugins
+    owner: jenkins
+    group: jenkins
+    recurse: true
+    state: directory
+
+# ------------------------------------------------------------- tooling
+# The controller builds nothing itself — work runs on agents — but it needs a
+# Docker socket to launch those agents and kubectl to report cluster state.
+- name: Install Docker Engine for agent provisioning
+  ansible.builtin.apt:
+    name:
+      - docker-ce
+      - docker-ce-cli
+      - docker-compose-plugin
+    state: present
+    update_cache: true
+
+- name: Add the Jenkins user to the docker group
+  ansible.builtin.user:
+    name: jenkins
+    groups: docker
+    append: true
+  notify: Restart Jenkins
+
+- name: Install Trivy for image scanning
+  ansible.builtin.include_role:
+    name: trivy
+  when: install_trivy | default(true)
+
+- name: Ensure Jenkins is running and enabled
+  ansible.builtin.systemd:
+    name: jenkins
+    state: started
+    enabled: true
+    daemon_reload: true
+
+- name: Wait for the Jenkins HTTP endpoint
+  ansible.builtin.uri:
+    url: "http://127.0.0.1:{{ jenkins_port }}/login"
+    status_code: [200, 403]
+  register: jenkins_up
+  retries: 30
+  delay: 10
+  until: jenkins_up.status in [200, 403]

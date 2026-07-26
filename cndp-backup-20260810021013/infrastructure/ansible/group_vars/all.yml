@@ -1,0 +1,52 @@
+---
+# Values shared by every host. Environment-specific overrides live in
+# group_vars/env_<name>.yml; secrets live in vault.yml, encrypted.
+
+project_name: ivolve
+platform_domain: ivolve.example.com
+
+# ------------------------------------------------------------- kubernetes
+kubernetes_version: "1.30.4"
+kubernetes_package_version: "1.30.4-1.1"
+containerd_version: "1.7.18"
+
+# Must not overlap the VPC CIDR (10.20.0.0/16) or routing breaks silently.
+pod_network_cidr: "192.168.0.0/16"
+service_cidr: "10.96.0.0/12"
+cluster_dns_domain: "cluster.local"
+
+cluster_name: ivolve
+# Set to the internal NLB from `terraform output apiserver_endpoint` for HA.
+control_plane_endpoint: "{{ hostvars[groups['control_plane'][0]].ansible_host }}:6443"
+
+calico_version: "v3.28.0"
+metrics_server_version: "v0.7.1"
+ingress_nginx_chart_version: "4.11.1"
+
+# ------------------------------------------------------------------ tooling
+helm_version: "3.15.3"
+jenkins_version: "2.462.1"
+sonarqube_version: "10.6-community"
+nexus_version: "3.70.1"
+trivy_version: "0.54.1"
+
+# ------------------------------------------------------------------- ports
+jenkins_port: 8080
+jenkins_agent_port: 50000
+sonarqube_port: 9000
+nexus_port: 8081
+
+# ---------------------------------------------------------------- hardening
+ssh_permit_root_login: "no"
+ssh_password_authentication: "no"
+enable_unattended_upgrades: true
+enable_auditd: true
+
+timezone: UTC
+
+# ---------------------------------------------------------------- gitops
+argocd_chart_version: "7.4.4"
+gitops_repo_url: "https://github.com/WaleedDarwesh/cloud-native-devops-platform.git"
+
+# ---------------------------------------------------------------- cicd
+cicd_network: ivolve-cicd

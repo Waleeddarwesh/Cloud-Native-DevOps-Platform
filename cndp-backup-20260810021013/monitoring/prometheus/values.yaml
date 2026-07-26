@@ -1,0 +1,127 @@
+###############################################################################
+# kube-prometheus-stack values consumed by the ArgoCD monitoring Application.
+# The Ansible role renders its own copy for the bootstrap path; this is the
+# GitOps-managed steady state.
+###############################################################################
+
+prometheus:
+  prometheusSpec:
+    retention: 30d
+    retentionSize: 45GB
+    replicas: 2
+    scrapeInterval: 30s
+    evaluationInterval: 30s
+
+    # Empty selectors mean "watch every namespace". Without these, a
+    # ServiceMonitor created by a team in its own namespace is silently
+    # ignored — one of the quietest ways monitoring stops working.
+    serviceMonitorSelectorNilUsesHelmValues: false
+    podMonitorSelectorNilUsesHelmValues: false
+    ruleSelectorNilUsesHelmValues: false
+
+    externalLabels:
+      cluster: ivolve
+      environment: production
+
+    storageSpec:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: gp3
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 50Gi
+
+    resources:
+      requests: { cpu: 500m, memory: 2Gi }
+      limits: { memory: 4Gi }
+
+    affinity:
+      podAntiAffinity:
+        requiredDuringSchedulingIgnoredDuringExecution:
+          - labelSelector:
+              matchLabels:
+                app.kubernetes.io/name: prometheus
+            topologyKey: kubernetes.io/hostname
+
+alertmanager:
+  alertmanagerSpec:
+    replicas: 2
+    retention: 120h
+    storage:
+      volumeClaimTemplate:
+        spec:
+          storageClassName: gp3
+          accessModes: ["ReadWriteOnce"]
+          resources:
+            requests:
+              storage: 5Gi
+
+grafana:
+  admin:
+    existingSecret: grafana-admin
+    userKey: admin-user
+    passwordKey: admin-password
+
+  persistence:
+    enabled: true
+    storageClassName: gp3
+    size: 10Gi
+
+  sidecar:
+    dashboards:
+      enabled: true
+      label: grafana_dashboard
+      searchNamespace: ALL
+    datasources:
+      enabled: true
+
+  grafana.ini:
+    server:
+      root_url: https://grafana.ivolve.example.com
+    security:
+      cookie_secure: true
+      disable_gravatar: true
+    auth.anonymous:
+      enabled: false
+    analytics:
+      reporting_enabled: false
+
+  ingress:
+    enabled: true
+    ingressClassName: nginx
+    annotations:
+      cert-manager.io/cluster-issuer: letsencrypt-prod
+    hosts: [grafana.ivolve.example.com]
+    tls:
+      - secretName: grafana-tls
+        hosts: [grafana.ivolve.example.com]
+
+prometheus-node-exporter:
+  # One exporter per node, tolerating every taint — otherwise control plane
+  # nodes are a monitoring blind spot exactly when they matter most.
+  tolerations:
+    - operator: Exists
+  resources:
+    requests: { cpu: 50m, memory: 64Mi }
+    limits: { memory: 128Mi }
+
+kubeStateMetrics:
+  enabled: true
+
+# kubeadm binds these to 0.0.0.0 per the cluster configuration, so the stack
+# can scrape them. On a managed control plane they would be unavailable.
+kubeControllerManager:
+  enabled: true
+  service: { port: 10257, targetPort: 10257 }
+kubeScheduler:
+  enabled: true
+  service: { port: 10259, targetPort: 10259 }
+kubeEtcd:
+  enabled: true
+  service: { port: 2381, targetPort: 2381 }
+kubeProxy:
+  enabled: true
+
+defaultRules:
+  create: true

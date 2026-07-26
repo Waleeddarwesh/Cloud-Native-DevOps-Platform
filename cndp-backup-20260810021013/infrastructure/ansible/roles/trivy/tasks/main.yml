@@ -1,0 +1,37 @@
+---
+# Trivy scans images in the pipeline and, via the operator, continuously
+# re-scans what is actually running in the cluster.
+
+- name: Install the Trivy repository key
+  ansible.builtin.get_url:
+    url: https://aquasecurity.github.io/trivy-repo/deb/public.key
+    dest: /etc/apt/keyrings/trivy.asc
+    mode: "0644"
+
+- name: Add the Trivy apt repository
+  ansible.builtin.apt_repository:
+    repo: "deb [signed-by=/etc/apt/keyrings/trivy.asc] https://aquasecurity.github.io/trivy-repo/deb {{ ansible_distribution_release }} main"
+    filename: trivy
+    state: present
+
+- name: Install Trivy
+  ansible.builtin.apt:
+    name: "trivy={{ trivy_version }}"
+    state: present
+    update_cache: true
+
+# Pre-warming the database means the first pipeline run of the day does not
+# pay a multi-minute download inside the build.
+- name: Pre-populate the vulnerability database
+  ansible.builtin.command:
+    cmd: trivy image --download-db-only
+  become_user: jenkins
+  changed_when: false
+
+- name: Install the Trivy ignore policy
+  ansible.builtin.copy:
+    src: trivyignore
+    dest: "{{ jenkins_home }}/.trivyignore"
+    owner: jenkins
+    group: jenkins
+    mode: "0644"

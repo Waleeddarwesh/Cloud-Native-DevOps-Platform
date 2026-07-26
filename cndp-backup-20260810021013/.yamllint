@@ -1,0 +1,29 @@
+extends: default
+
+rules:
+  # Kubernetes manifests and Helm values routinely exceed 80 columns; wrapping
+  # them hurts readability more than the long line does.
+  line-length:
+    max: 140
+    level: warning
+
+  # Helm templates legitimately produce lines that look like bad indentation.
+  indentation:
+    spaces: 2
+    indent-sequences: consistent
+
+  comments:
+    min-spaces-from-content: 1
+
+  # "on:" in GitHub workflows is parsed as the boolean true without this.
+  truthy:
+    allowed-values: ["true", "false", "on"]
+
+  document-start: disable
+  braces:
+    max-spaces-inside: 1
+
+ignore: |
+  kubernetes/helm/*/templates/
+  .terraform/
+  node_modules/

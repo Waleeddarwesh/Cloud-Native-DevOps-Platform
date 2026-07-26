@@ -1,0 +1,22 @@
+{
+  "name": "ivolve-storefront",
+  "version": "1.0.0",
+  "description": "iVolve Platform storefront service",
+  "main": "server.js",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "start": "node server.js",
+    "test": "node --test test/",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "dotenv": "^16.4.5",
+    "express": "^4.19.2",
+    "morgan": "^1.10.0",
+    "mysql2": "^3.9.7",
+    "prom-client": "^15.1.2"
+  },
+  "devDependencies": {
+    "eslint": "^8.57.0"
+  }
+}

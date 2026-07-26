@@ -1,0 +1,134 @@
+# In-cluster MySQL for environments without RDS (local clusters, cost-capped
+# dev). Production points DB_HOST at the RDS endpoint instead and this
+# StatefulSet is excluded by the overlay.
+apiVersion: v1
+kind: Service
+metadata:
+  name: ivolve-mysql
+  namespace: ivolve
+  labels:
+    app.kubernetes.io/name: ivolve-mysql
+spec:
+  # Headless: each pod gets a stable DNS name (ivolve-mysql-0.ivolve-mysql),
+  # which is what makes a StatefulSet addressable at all.
+  clusterIP: None
+  selector:
+    app.kubernetes.io/name: ivolve-mysql
+  ports:
+    - name: mysql
+      port: 3306
+      targetPort: mysql
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: ivolve-mysql
+  namespace: ivolve
+  labels:
+    app.kubernetes.io/name: ivolve-mysql
+    app.kubernetes.io/component: database
+spec:
+  serviceName: ivolve-mysql
+  replicas: 1
+
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: ivolve-mysql
+
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: ivolve-mysql
+        app.kubernetes.io/component: database
+
+    spec:
+      terminationGracePeriodSeconds: 60
+
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+
+      containers:
+        - name: mysql
+          image: mysql:8.0.37
+          args:
+            - --default-authentication-plugin=caching_sha2_password
+            - --max-connections=200
+            - --slow-query-log=1
+            - --long-query-time=2
+
+          ports:
+            - name: mysql
+              containerPort: 3306
+
+          env:
+            - name: MYSQL_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: ivolve-db, key: root-password }
+            - name: MYSQL_DATABASE
+              valueFrom:
+                configMapKeyRef: { name: ivolve-config, key: DB_NAME }
+            - name: MYSQL_USER
+              valueFrom:
+                configMapKeyRef: { name: ivolve-config, key: DB_USER }
+            - name: MYSQL_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: ivolve-db, key: password }
+
+          resources:
+            requests:
+              cpu: 500m
+              memory: 1Gi
+            limits:
+              memory: 2Gi
+
+          # mysqladmin ping proves the server accepts connections, which a TCP
+          # check on 3306 does not during crash recovery.
+          livenessProbe:
+            exec:
+              command: ["sh", "-c", "mysqladmin ping -h 127.0.0.1 -u root -p\"$MYSQL_ROOT_PASSWORD\""]
+            initialDelaySeconds: 60
+            periodSeconds: 20
+            timeoutSeconds: 5
+
+          readinessProbe:
+            exec:
+              command: ["sh", "-c", "mysql -h 127.0.0.1 -u root -p\"$MYSQL_ROOT_PASSWORD\" -e 'SELECT 1'"]
+            initialDelaySeconds: 20
+            periodSeconds: 10
+            timeoutSeconds: 5
+
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            # mysqld writes to its data directory and to /tmp, so the root
+            # filesystem cannot be read-only here; both paths are volumes.
+            readOnlyRootFilesystem: false
+
+          volumeMounts:
+            - name: data
+              mountPath: /var/lib/mysql
+            - name: tmp
+              mountPath: /tmp
+
+      volumes:
+        - name: tmp
+          emptyDir:
+            sizeLimit: 512Mi
+
+  # volumeClaimTemplates, not a shared PVC: each replica keeps its own durable
+  # volume, and the volume follows the pod identity across reschedules.
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: ["ReadWriteOnce"]
+        storageClassName: gp3
+        resources:
+          requests:
+            storage: 20Gi

@@ -1,0 +1,18 @@
+{{- if and .Values.storefront.enabled .Values.storefront.persistence.enabled }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "ivolve.fullname" . }}-logs
+  labels:
+    {{- include "ivolve.labels" . | nindent 4 }}
+  annotations:
+    # Keep the volume when the release is uninstalled: logs are evidence, and
+    # a helm rollback should not lose them.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: ["ReadWriteOnce"]
+  storageClassName: {{ .Values.global.storageClass }}
+  resources:
+    requests:
+      storage: {{ .Values.storefront.persistence.size }}
+{{- end }}
