@@ -1,6 +1,0 @@
-target/
-.git/
-.mvn/
-*.md
-Dockerfile
-.dockerignore
